@@ -22,6 +22,27 @@ func _exit_tree() -> void:
 # Android Export Plugin
 # ============================================================================
 class AndroidExportPlugin extends EditorExportPlugin:
+	const SDK_VERSION := "11.9.0"
+	const CORE := "revenue_cat/revenue_cat_version"
+	const UI := "revenue_cat/revenue_cat_ui_version"
+
+	static func version_warning(core: String, ui: String) -> String:
+		if core != ui:
+			return "RevenueCat core and UI versions differ (%s and %s). Set both to %s." % [core, ui, SDK_VERSION]
+		var parts := core.split(".")
+		var minimum := SDK_VERSION.split(".")
+		if parts.size() == 3 and parts[0].is_valid_int() and parts[1].is_valid_int() and parts[2].is_valid_int():
+			if parts[0] == minimum[0] and int(parts[1]) >= int(minimum[1]) and int(parts[2]) >= 0:
+				return ""
+		return "RevenueCat %s is unsupported or unverified. Set both Android SDK versions to %s." % [core, SDK_VERSION]
+
+
+	func _get_export_option_warning(platform: EditorExportPlatform, option: String) -> String:
+		if option != CORE or not _supports_platform(platform) or not get_option("revenue_cat/enable_revenue_cat"):
+			return ""
+		return version_warning(str(get_option(CORE)), str(get_option(UI)))
+
+
 	func _get_name() -> String:
 		return PLUGIN_NAME
 	
@@ -48,19 +69,19 @@ class AndroidExportPlugin extends EditorExportPlugin:
 		# RevenueCat version
 		options.append({
 			"option": {
-				"name": "revenue_cat/revenue_cat_version",
+				"name": CORE,
 				"type": TYPE_STRING
 			},
-			"default_value": "11.9.0"
+			"default_value": SDK_VERSION
 		})
 
 		# RevenueCat UI version
 		options.append({
 			"option": {
-				"name": "revenue_cat/revenue_cat_ui_version",
+				"name": UI,
 				"type": TYPE_STRING
 			},
-			"default_value": "11.9.0"
+			"default_value": SDK_VERSION
 		})
 		
 		return options
@@ -71,12 +92,12 @@ class AndroidExportPlugin extends EditorExportPlugin:
 		
 		if get_option("revenue_cat/enable_revenue_cat"):
 			# core
-			var version = get_option("revenue_cat/revenue_cat_version")
+			var version = get_option(CORE)
 			dependencies.append("com.revenuecat.purchases:purchases:" + version)
 			print("[RevenueCat] Adding RevenueCat dependency (v%s)" % version)
 
 			# ui
-			var version_ui = get_option("revenue_cat/revenue_cat_ui_version")
+			var version_ui = get_option(UI)
 			dependencies.append("com.revenuecat.purchases:purchases-ui:" + version_ui)
 			print("[RevenueCat] Adding RevenueCat UI dependency (v%s)" % version_ui)
 

@@ -15,6 +15,7 @@ public:
     static GodotxRevenueCat *get_singleton();
 
     void initialize(String api_key, String user_id, bool debug);
+    void initialize_with_options(String api_key, String user_id, bool debug, Dictionary options);
     void get_customer_info();
     void purchase(String product_id);
     void purchase_package(String offering_id, String package_id);

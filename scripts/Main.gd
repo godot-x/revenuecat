@@ -7,6 +7,7 @@ var sdk_initialized := false
 @onready var api_key_edit = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/ApiKeyEdit
 @onready var user_id_edit = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/UserIdEdit
 @onready var debug_check = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/DebugCheck
+@onready var manual_identifiers_check = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/ManualIdentifiersCheck
 @onready var purchases_product_id_edit = $VBoxContainer/ScrollContainer/Content/SectionPurchases/SectionPurchasesVBox/PurchasesProductId
 @onready var fetch_products_ids_edit = $VBoxContainer/ScrollContainer/Content/SectionProducts/SectionProductsVBox/FetchProductsHBox/FetchProductsIds
 @onready var login_user_id_edit = $VBoxContainer/ScrollContainer/Content/SectionLogin/SectionLoginVBox/LoginHBox/LoginUserId
@@ -120,9 +121,14 @@ func _on_initialize_pressed():
 		log_message("⚠️ API Key required")
 		return
 
-	revenuecat.initialize(api_key, user_id, debug_mode)
+	if manual_identifiers_check.button_pressed:
+		revenuecat.initialize_with_options(api_key, user_id, debug_mode, {
+			"manual_device_identifier_collection": true
+		})
+	else:
+		revenuecat.initialize(api_key, user_id, debug_mode)
 	sdk_initialized = true
-	log_message("➡️ initialize(api_key=%s, user_id=%s)" % [api_key, user_id])
+	log_message("➡️ Initialized RevenueCat")
 
 
 func _on_get_customer_info_pressed():

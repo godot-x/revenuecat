@@ -110,6 +110,12 @@ theme_override_colors/font_color = Color(1, 1, 1, 1)
 theme_override_font_sizes/font_size = 20
 text = "Enable debug"
 
+[node name="ManualIdentifiersCheck" type="CheckBox" parent="VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 20
+text = "Disable automatic device identifier collection"
+
 [node name="InitializeButton" type="Button" parent="VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox"]
 custom_minimum_size = Vector2(0, 70)
 layout_mode = 2

@@ -1,19 +1,15 @@
 #import "godotx_revenuecat.h"
-#import "godotx_revenuecat_ads_bridge.h"
 #import "godotx_revenuecat_paywall_delegate.h"
 #import <Foundation/Foundation.h>
-#include <cerrno>
-#include <cmath>
-#include <cstdlib>
-#include <cstring>
-#include <limits>
+#include <atomic>
+#include "customer_info_policy.h"
 
 @import RevenueCat;
 @import RevenueCatUI;
 
 GodotxRevenueCat *GodotxRevenueCat::instance = nullptr;
 
-static void godotx_revenuecat_add_primary_entitlement_fields(Dictionary &d, RCCustomerInfo *info, NSString *product_id);
+static void godotx_revenuecat_add_entitlements(Dictionary &d, RCCustomerInfo *info, NSString *product_id);
 
 static Dictionary godotx_customer_info_dict(RCCustomerInfo *info) {
     Dictionary d;
@@ -26,7 +22,7 @@ static Dictionary godotx_customer_info_dict(RCCustomerInfo *info) {
     }
     d["active_ids"] = ids;
     if (info) {
-        godotx_revenuecat_add_primary_entitlement_fields(d, info, nil);
+        godotx_revenuecat_add_entitlements(d, info, nil);
     }
     return d;
 }
@@ -71,50 +67,37 @@ static bool godotx_revenuecat_entitlement_is_verified(RCVerificationResult verif
 }
 
 static bool godotx_revenuecat_active_for_verification(RCEntitlementInfo *ent) {
-    if (!ent.isActive) return false;
-    return ent.verification != RCVerificationResultVerifiedOnDevice ||
-           !ent.expirationDate || ent.expirationDate.timeIntervalSinceNow > 0;
+    return customer_policy::active(ent.isActive, ent.verification == RCVerificationResultVerifiedOnDevice,
+                                   ent.expirationDate && ent.expirationDate.timeIntervalSinceNow <= 0);
 }
 
-static void godotx_revenuecat_add_primary_entitlement_fields(Dictionary &d, RCCustomerInfo *info, NSString *product_id) {
+static void godotx_revenuecat_add_entitlements(Dictionary &d, RCCustomerInfo *info, NSString *product_id) {
     if (!info) {
         return;
     }
     NSDictionary<NSString *, RCEntitlementInfo *> *entitlements = info.entitlements.all;
-    if (entitlements.count == 0) {
-        return;
-    }
-
-    NSArray<NSString *> *keys = [entitlements.allKeys sortedArrayUsingSelector:@selector(compare:)];
-    RCEntitlementInfo *chosen = nil;
-    if (product_id && product_id.length > 0) {
-        for (NSString *key in keys) {
-            RCEntitlementInfo *ent = entitlements[key];
-            if (ent.productIdentifier && [ent.productIdentifier isEqualToString:product_id]) {
-                chosen = ent;
-                break;
-            }
+    Dictionary all;
+    NSString *match = nil;
+    int matches = 0;
+    for (NSString *key in entitlements) {
+        RCEntitlementInfo *ent = entitlements[key];
+        Dictionary entry;
+        entry["active"] = godotx_revenuecat_active_for_verification(ent);
+        entry["verification"] = godotx_revenuecat_verification_string(ent.verification);
+        all[String::utf8(key.UTF8String)] = entry;
+        if (!product_id || (product_id.length && [ent.productIdentifier isEqualToString:product_id])) {
+            match = key;
+            matches++;
         }
     }
-    if (!chosen) {
-        for (NSString *key in keys) {
-            RCEntitlementInfo *ent = entitlements[key];
-            if (ent.isActive) {
-                chosen = ent;
-                break;
-            }
-        }
+    d["entitlements"] = all;
+    if (matches == 1) {
+        String key = String::utf8(match.UTF8String);
+        Dictionary entry = all[key];
+        d["entitlement_id"] = key;
+        d["active"] = entry["active"];
+        d["verification"] = entry["verification"];
     }
-    if (!chosen) {
-        chosen = entitlements[keys.firstObject];
-    }
-    if (!chosen) {
-        return;
-    }
-
-    d["entitlement_id"] = chosen.identifier ? String::utf8(chosen.identifier.UTF8String) : "";
-    d["active"] = godotx_revenuecat_active_for_verification(chosen);
-    d["verification"] = godotx_revenuecat_verification_string(chosen.verification);
 }
 
 static void godotx_revenuecat_emit_verified_entitlements(RCCustomerInfo *info) {
@@ -147,6 +130,21 @@ static GodotxRevenueCatPaywallDelegate *pw_delegate = nullptr;
 static RCCustomerInfo *currentCustomerInfo = nullptr;
 
 static NSString *currentCustomerUserID = nil;
+static std::atomic<uint64_t> accountGeneration{0};
+
+// Capture before product lookup. A login followed by logout can return to the
+// same ID, so checking only the ID at completion is insufficient.
+struct CustomerRequest {
+    uint64_t generation = accountGeneration.load();
+    RCPurchases *purchases = RCPurchases.sharedPurchases;
+    NSString *userID = purchases.appUserID;
+
+    bool current() const {
+        return RCPurchases.isConfigured && customer_policy::current(
+            generation, accountGeneration.load(), purchases == RCPurchases.sharedPurchases,
+            [userID isEqualToString:purchases.appUserID]);
+    }
+};
 
 static RCCustomerInfo *customer_info_for_user(NSString *userID) {
     return [currentCustomerUserID isEqualToString:userID] ? currentCustomerInfo : nil;
@@ -167,8 +165,7 @@ static RCCustomerInfo *apply_customer_refresh(RCCustomerInfo *info, NSString *us
         // must be able to supersede them even if the device clock runs ahead.
         bool replacingOffline = latest.entitlements.verification == RCVerificationResultVerifiedOnDevice &&
                                 info.entitlements.verification != RCVerificationResultVerifiedOnDevice;
-        if (latest != atStart && order != NSOrderedDescending) return latest;
-        if (!replacingOffline && order == NSOrderedAscending) return latest;
+        if (customer_policy::keep_latest(order, latest != atStart, replacingOffline)) return latest;
     }
     remember_customer_info(info, userID);
     return info;
@@ -176,11 +173,12 @@ static RCCustomerInfo *apply_customer_refresh(RCCustomerInfo *info, NSString *us
 
 - (void)purchases:(RCPurchases *)purchases receivedUpdatedCustomerInfo:(RCCustomerInfo *)info {
     NSString *userID = purchases.appUserID;
-    if (purchases != RCPurchases.sharedPurchases ||
+    CustomerRequest request;
+    if (purchases != request.purchases ||
         apply_customer_refresh(info, userID, customer_info_for_user(userID)) != info) return;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (info != customer_info_for_user(purchases.appUserID)) return;
+        if (!request.current() || info != customer_info_for_user(userID)) return;
         godotx_revenuecat_emit_signal("customer_info_changed", godotx_customer_info_dict(info));
         godotx_revenuecat_emit_verified_entitlements(info);
     });
@@ -190,190 +188,6 @@ static RCCustomerInfo *apply_customer_refresh(RCCustomerInfo *info, NSString *us
 
 GodotxRevenueCat *GodotxRevenueCat::get_singleton() {
     return instance;
-}
-
-static void godotx_revenuecat_emit_ad_tracking_error(const char *method, const char *field, const char *error) {
-    Dictionary out;
-    out["method"] = method;
-    out["field"] = field;
-    out["error"] = error;
-
-    GodotxRevenueCat *plugin = GodotxRevenueCat::get_singleton();
-    if (plugin) {
-        plugin->emit_signal("ad_tracking_error", out);
-    }
-}
-
-static NSString *godotx_revenuecat_nsstring(const String &value) {
-    return @(value.utf8().get_data());
-}
-
-static bool godotx_revenuecat_optional_string(Dictionary data, const char *method, const char *key, NSString * __strong *out) {
-    *out = nil;
-    if (!data.has(key)) {
-        return true;
-    }
-
-    Variant value = data[key];
-    if (value.get_type() == Variant::NIL) {
-        return true;
-    }
-    if (value.get_type() != Variant::STRING) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "invalid_type");
-        return false;
-    }
-
-    String str = value;
-    str = str.strip_edges();
-    if (str.is_empty()) {
-        return true;
-    }
-
-    *out = godotx_revenuecat_nsstring(str);
-    return true;
-}
-
-static bool godotx_revenuecat_required_string(Dictionary data, const char *method, const char *key, NSString * __strong *out) {
-    *out = nil;
-    if (!data.has(key)) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "required");
-        return false;
-    }
-
-    Variant value = data[key];
-    if (value.get_type() == Variant::NIL) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "required");
-        return false;
-    }
-    if (value.get_type() != Variant::STRING) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "invalid_type");
-        return false;
-    }
-
-    String str = value;
-    str = str.strip_edges();
-    if (str.is_empty()) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "required");
-        return false;
-    }
-
-    *out = godotx_revenuecat_nsstring(str);
-    return true;
-}
-
-static bool godotx_revenuecat_parse_int64(Variant value, int64_t *out) {
-    if (value.get_type() == Variant::INT) {
-        *out = (int64_t)value;
-        return true;
-    }
-    if (value.get_type() == Variant::FLOAT) {
-        double number = (double)value;
-        if (!std::isfinite(number) || std::trunc(number) != number) {
-            return false;
-        }
-        if (number < -9223372036854775808.0 || number >= 9223372036854775808.0) {
-            return false;
-        }
-        *out = (int64_t)number;
-        return true;
-    }
-    if (value.get_type() == Variant::STRING) {
-        String str = value;
-        str = str.strip_edges();
-        if (str.is_empty()) {
-            return false;
-        }
-        CharString utf8 = str.utf8();
-        const char *start = utf8.get_data();
-        char *end = nullptr;
-        errno = 0;
-        long long parsed = std::strtoll(start, &end, 10);
-        if (errno == ERANGE || end == start || *end != '\0') {
-            return false;
-        }
-        *out = (int64_t)parsed;
-        return true;
-    }
-    return false;
-}
-
-static bool godotx_revenuecat_required_int64(Dictionary data, const char *method, const char *key, int64_t *out) {
-    if (!data.has(key) || data[key].get_type() == Variant::NIL) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "required_number");
-        return false;
-    }
-
-    Variant value = data[key];
-    if (!godotx_revenuecat_parse_int64(value, out)) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "invalid_number");
-        return false;
-    }
-    return true;
-}
-
-static bool godotx_revenuecat_optional_int(Dictionary data, const char *method, const char *key, NSNumber * __strong *out) {
-    *out = nil;
-    if (!data.has(key)) {
-        return true;
-    }
-
-    Variant value = data[key];
-    if (value.get_type() == Variant::NIL) {
-        return true;
-    }
-
-    int64_t parsed = 0;
-    if (!godotx_revenuecat_parse_int64(value, &parsed) ||
-            parsed < std::numeric_limits<int32_t>::min() ||
-            parsed > std::numeric_limits<int32_t>::max()) {
-        godotx_revenuecat_emit_ad_tracking_error(method, key, "invalid_number");
-        return false;
-    }
-
-    *out = @((int32_t)parsed);
-    return true;
-}
-
-struct GodotxRevenueCatAdData {
-    NSString *networkName;
-    NSString *mediatorName;
-    NSString *adFormat;
-    NSString *placement;
-    NSString *adUnitId;
-    NSString *impressionId;
-};
-
-static bool godotx_revenuecat_common_ad_data(Dictionary data, const char *method, bool require_impression_id, GodotxRevenueCatAdData *out) {
-    out->networkName = nil;
-    out->mediatorName = nil;
-    out->adFormat = nil;
-    out->placement = nil;
-    out->adUnitId = nil;
-    out->impressionId = nil;
-
-    if (!godotx_revenuecat_required_string(data, method, "mediator_name", &out->mediatorName)) {
-        return false;
-    }
-    if (!godotx_revenuecat_required_string(data, method, "ad_format", &out->adFormat)) {
-        return false;
-    }
-    if (!godotx_revenuecat_required_string(data, method, "ad_unit_id", &out->adUnitId)) {
-        return false;
-    }
-    if (require_impression_id) {
-        if (!godotx_revenuecat_required_string(data, method, "impression_id", &out->impressionId)) {
-            return false;
-        }
-    } else if (!godotx_revenuecat_optional_string(data, method, "impression_id", &out->impressionId)) {
-        return false;
-    }
-    if (!godotx_revenuecat_optional_string(data, method, "network_name", &out->networkName)) {
-        return false;
-    }
-    if (!godotx_revenuecat_optional_string(data, method, "placement", &out->placement)) {
-        return false;
-    }
-    return true;
 }
 
 GodotxRevenueCat::GodotxRevenueCat() {
@@ -386,6 +200,7 @@ GodotxRevenueCat::GodotxRevenueCat() {
 }
 
 GodotxRevenueCat::~GodotxRevenueCat() {
+    ++accountGeneration;
     if (instance == this) {
         instance = nullptr;
     }
@@ -410,6 +225,7 @@ void GodotxRevenueCat::_bind_methods() {
     ADD_SIGNAL(MethodInfo("manage_subscriptions_finished", PropertyInfo(Variant::DICTIONARY, "data")));
     ADD_SIGNAL(MethodInfo("ad_tracking_error", PropertyInfo(Variant::DICTIONARY, "data")));
 
+    ClassDB::bind_method(D_METHOD("initialize_with_options", "api_key", "user_id", "debug", "options"), &GodotxRevenueCat::initialize_with_options);
     ClassDB::bind_method(D_METHOD("initialize", "api_key", "user_id", "debug"), &GodotxRevenueCat::initialize);
     ClassDB::bind_method(D_METHOD("get_customer_info"), &GodotxRevenueCat::get_customer_info);
     ClassDB::bind_method(D_METHOD("purchase", "product_id"), &GodotxRevenueCat::purchase);
@@ -435,6 +251,11 @@ void GodotxRevenueCat::_bind_methods() {
 }
 
 void GodotxRevenueCat::initialize(String api_key, String user_id, bool debug) {
+    initialize_with_options(api_key, user_id, debug, Dictionary());
+}
+
+void GodotxRevenueCat::initialize_with_options(String api_key, String user_id, bool debug, Dictionary options) {
+    ++accountGeneration;
     if (debug) {
         RCPurchases.logLevel = RCLogLevelDebug;
     } else {
@@ -451,7 +272,10 @@ void GodotxRevenueCat::initialize(String api_key, String user_id, bool debug) {
     RCConfigurationBuilder *builder = [[RCConfigurationBuilder alloc] initWithAPIKey:api];
     builder = [builder withAppUserID:uid];
     builder = [builder withEntitlementVerificationMode:RCEntitlementVerificationModeInformational];
-    builder = [builder withDeviceIdentifierCollectionMode:RCDeviceIdentifierCollectionMode.manualOnly];
+    Variant manual = options.get("manual_device_identifier_collection", false);
+    if (manual.get_type() == Variant::BOOL && (bool)manual) {
+        builder = [builder withDeviceIdentifierCollectionMode:RCDeviceIdentifierCollectionMode.manualOnly];
+    }
     [RCPurchases configureWithConfigurationBuilder:builder];
     
     if (!s_delegate) {
@@ -462,16 +286,17 @@ void GodotxRevenueCat::initialize(String api_key, String user_id, bool debug) {
 }
 
 void GodotxRevenueCat::get_customer_info() {
-    RCPurchases *purchases = RCPurchases.sharedPurchases;
-    NSString *userID = purchases.appUserID;
+    CustomerRequest request;
+    RCPurchases *purchases = request.purchases;
+    NSString *userID = request.userID;
     RCCustomerInfo *atStart = customer_info_for_user(userID);
     [purchases getCustomerInfoWithCompletion:^(RCCustomerInfo *response, NSError *error) {
-        if (purchases != RCPurchases.sharedPurchases || ![userID isEqualToString:purchases.appUserID]) return;
+        if (!request.current()) return;
         RCCustomerInfo *info = response ? apply_customer_refresh(response, userID, atStart) : nil;
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (purchases != RCPurchases.sharedPurchases || ![userID isEqualToString:purchases.appUserID]) return;
+            if (!request.current()) return;
             RCCustomerInfo *latest = info ? customer_info_for_user(userID) : nil;
             Dictionary d = godotx_customer_info_dict(latest);
             if (error) d["error"] = err;
@@ -484,11 +309,15 @@ void GodotxRevenueCat::get_customer_info() {
 }
 
 void GodotxRevenueCat::purchase(String pid) {
+    CustomerRequest request;
+    RCCustomerInfo *atStart = customer_info_for_user(request.userID);
     NSString *productId = @(pid.utf8().get_data());
     
-    [[RCPurchases sharedPurchases] getProductsWithIdentifiers:@[productId] completion:^(NSArray<RCStoreProduct *> *products) {
+    [request.purchases getProductsWithIdentifiers:@[productId] completion:^(NSArray<RCStoreProduct *> *products) {
+        if (!request.current()) return;
         if (products.count == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!request.current()) return;
                 Dictionary d;
                 d["cancelled"] = false;
                 d["active_entitlements"] = 0;
@@ -502,14 +331,15 @@ void GodotxRevenueCat::purchase(String pid) {
         
         RCStoreProduct *p = products.firstObject;
         
-        [[RCPurchases sharedPurchases] purchaseProduct:p withCompletion:^(RCStoreTransaction *tx, RCCustomerInfo *info, NSError *error, BOOL cancelled) {
-            if (info) remember_customer_info(info, RCPurchases.sharedPurchases.appUserID);
-            int count = info ? (int)info.entitlements.active.count : 0;
+        [request.purchases purchaseProduct:p withCompletion:^(RCStoreTransaction *tx, RCCustomerInfo *response, NSError *error, BOOL cancelled) {
             String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
             String tid = tx && tx.transactionIdentifier ? String::utf8(tx.transactionIdentifier.UTF8String) : "";
             bool success = error == nil && !cancelled;
             
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!request.current()) return;
+                RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
+                int count = (int)info.entitlements.active.count;
                 Dictionary d;
                 d["cancelled"] = cancelled;
                 d["active_entitlements"] = count;
@@ -517,7 +347,7 @@ void GodotxRevenueCat::purchase(String pid) {
                 d["product_id"] = pid;
                 d["transaction_id"] = tid;
                 if (success && info) {
-                    godotx_revenuecat_add_primary_entitlement_fields(d, info, productId);
+                    godotx_revenuecat_add_entitlements(d, info, productId);
                 }
                 godotx_revenuecat_emit_signal("purchase_result", d);
                 if (success && info) {
@@ -626,111 +456,20 @@ void GodotxRevenueCat::fetch_products(Array ids) {
     }];
 }
 
-void GodotxRevenueCat::track_ad_loaded(Dictionary data) {
-    GodotxRevenueCatAdData adData;
-    if (!godotx_revenuecat_common_ad_data(data, "track_ad_loaded", true, &adData)) {
-        return;
-    }
-
-    [GodotxRevenueCatAdsBridge trackAdLoadedWithNetworkName:adData.networkName
-                                               mediatorName:adData.mediatorName
-                                                   adFormat:adData.adFormat
-                                                  placement:adData.placement
-                                                   adUnitId:adData.adUnitId
-                                               impressionId:adData.impressionId];
-}
-
-void GodotxRevenueCat::track_ad_displayed(Dictionary data) {
-    GodotxRevenueCatAdData adData;
-    if (!godotx_revenuecat_common_ad_data(data, "track_ad_displayed", true, &adData)) {
-        return;
-    }
-
-    [GodotxRevenueCatAdsBridge trackAdDisplayedWithNetworkName:adData.networkName
-                                                  mediatorName:adData.mediatorName
-                                                      adFormat:adData.adFormat
-                                                     placement:adData.placement
-                                                      adUnitId:adData.adUnitId
-                                                  impressionId:adData.impressionId];
-}
-
-void GodotxRevenueCat::track_ad_opened(Dictionary data) {
-    GodotxRevenueCatAdData adData;
-    if (!godotx_revenuecat_common_ad_data(data, "track_ad_opened", true, &adData)) {
-        return;
-    }
-
-    [GodotxRevenueCatAdsBridge trackAdOpenedWithNetworkName:adData.networkName
-                                               mediatorName:adData.mediatorName
-                                                   adFormat:adData.adFormat
-                                                  placement:adData.placement
-                                                   adUnitId:adData.adUnitId
-                                               impressionId:adData.impressionId];
-}
-
-void GodotxRevenueCat::track_ad_revenue(Dictionary data) {
-    GodotxRevenueCatAdData adData;
-    if (!godotx_revenuecat_common_ad_data(data, "track_ad_revenue", true, &adData)) {
-        return;
-    }
-
-    int64_t revenue_micros = 0;
-    if (!godotx_revenuecat_required_int64(data, "track_ad_revenue", "revenue_micros", &revenue_micros)) {
-        return;
-    }
-
-    NSString *currency = nil;
-    if (!godotx_revenuecat_required_string(data, "track_ad_revenue", "currency", &currency)) {
-        return;
-    }
-
-    NSString *precision = nil;
-    if (!godotx_revenuecat_optional_string(data, "track_ad_revenue", "precision", &precision)) {
-        return;
-    }
-    if (!precision) {
-        precision = @"unknown";
-    }
-
-    [GodotxRevenueCatAdsBridge trackAdRevenueWithNetworkName:adData.networkName
-                                                mediatorName:adData.mediatorName
-                                                    adFormat:adData.adFormat
-                                                   placement:adData.placement
-                                                    adUnitId:adData.adUnitId
-                                                impressionId:adData.impressionId
-                                               revenueMicros:revenue_micros
-                                                    currency:currency
-                                                   precision:precision];
-}
-
-void GodotxRevenueCat::track_ad_failed_to_load(Dictionary data) {
-    GodotxRevenueCatAdData adData;
-    if (!godotx_revenuecat_common_ad_data(data, "track_ad_failed_to_load", false, &adData)) {
-        return;
-    }
-
-    NSNumber *mediator_error_code = nil;
-    if (!godotx_revenuecat_optional_int(data, "track_ad_failed_to_load", "mediator_error_code", &mediator_error_code)) {
-        return;
-    }
-
-    [GodotxRevenueCatAdsBridge trackAdFailedToLoadWithMediatorName:adData.mediatorName
-                                                         adFormat:adData.adFormat
-                                                        placement:adData.placement
-                                                         adUnitId:adData.adUnitId
-                                                mediatorErrorCode:mediator_error_code];
-}
-
 void GodotxRevenueCat::login(String user_id) {
+    const uint64_t generation = ++accountGeneration;
     NSString *uid = @(user_id.utf8().get_data());
     
     [[RCPurchases sharedPurchases] logIn:uid completion:^(RCCustomerInfo *info, BOOL created, NSError *error) {
-        if (info) remember_customer_info(info, RCPurchases.sharedPurchases.appUserID);
+        if (generation != accountGeneration.load()) return;
+        NSString *userID = RCPurchases.sharedPurchases.appUserID;
+        if (info && !error) remember_customer_info(info, userID);
         int count = info ? (int)info.entitlements.active.count : 0;
         bool success = error == nil;
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
         
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != accountGeneration.load() || ![userID isEqualToString:RCPurchases.sharedPurchases.appUserID]) return;
             Dictionary d;
             d["success"] = success;
             d["created"] = created;
@@ -745,13 +484,17 @@ void GodotxRevenueCat::login(String user_id) {
 }
 
 void GodotxRevenueCat::logout() {
+    const uint64_t generation = ++accountGeneration;
     [[RCPurchases sharedPurchases] logOutWithCompletion:^(RCCustomerInfo *info, NSError *error) {
-        if (info) remember_customer_info(info, RCPurchases.sharedPurchases.appUserID);
+        if (generation != accountGeneration.load()) return;
+        NSString *userID = RCPurchases.sharedPurchases.appUserID;
+        if (info && !error) remember_customer_info(info, userID);
         int count = info ? (int)info.entitlements.active.count : 0;
         bool success = error == nil;
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
         
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != accountGeneration.load() || ![userID isEqualToString:RCPurchases.sharedPurchases.appUserID]) return;
             Dictionary d;
             d["success"] = success;
             if (error) d["error"] = err;
@@ -765,7 +508,7 @@ void GodotxRevenueCat::logout() {
 }
 
 void GodotxRevenueCat::is_subscriber() {
-    bool active = currentCustomerInfo && ((RCCustomerInfo *)currentCustomerInfo).entitlements.active.count > 0;
+    bool active = RCPurchases.isConfigured && customer_info_for_user(RCPurchases.sharedPurchases.appUserID).entitlements.active.count > 0;
     dispatch_async(dispatch_get_main_queue(), ^{
         godotx_revenuecat_emit_signal("subscriber", active);
     });
@@ -774,11 +517,12 @@ void GodotxRevenueCat::is_subscriber() {
 void GodotxRevenueCat::check_entitlement(String entitlement_id) {
     NSString *eid = @(entitlement_id.utf8().get_data());
     
-    RCPurchases *purchases = RCPurchases.sharedPurchases;
-    NSString *userID = purchases.appUserID;
+    CustomerRequest request;
+    RCPurchases *purchases = request.purchases;
+    NSString *userID = request.userID;
     RCCustomerInfo *atStart = customer_info_for_user(userID);
     [purchases getCustomerInfoWithCompletion:^(RCCustomerInfo *response, NSError *error) {
-        if (purchases != RCPurchases.sharedPurchases || ![userID isEqualToString:purchases.appUserID]) return;
+        if (!request.current()) return;
         RCCustomerInfo *info = response ? apply_customer_refresh(response, userID, atStart) : nil;
         bool active = false;
         
@@ -788,16 +532,17 @@ void GodotxRevenueCat::check_entitlement(String entitlement_id) {
         }
         
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (!request.current()) return;
             godotx_revenuecat_emit_signal("entitlement", entitlement_id, active);
         });
     }];
 }
 
 bool GodotxRevenueCat::has_entitlement(String entitlement_id) {
-    if (!currentCustomerInfo) return false;
+    if (!RCPurchases.isConfigured) return false;
     
     NSString *eid = @(entitlement_id.utf8().get_data());
-    RCEntitlementInfo *ent = ((RCCustomerInfo*)currentCustomerInfo).entitlements[eid];
+    RCEntitlementInfo *ent = customer_info_for_user(RCPurchases.sharedPurchases.appUserID).entitlements[eid];
     return ent && ent.isActive;
 }
 
@@ -808,29 +553,34 @@ void GodotxRevenueCat::check_verified_entitlement(String entitlement_id) {
     }
 
     NSString *eid = @(entitlement_id.utf8().get_data());
-    RCPurchases *purchases = RCPurchases.sharedPurchases;
-    NSString *userID = purchases.appUserID;
+    CustomerRequest request;
+    RCPurchases *purchases = request.purchases;
+    NSString *userID = request.userID;
     RCCustomerInfo *atStart = customer_info_for_user(userID);
     [purchases getCustomerInfoWithFetchPolicy:RCCacheFetchPolicyFetchCurrent completion:^(RCCustomerInfo *info, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             // A response for a previous account must not change the current user's access.
-            if (purchases != RCPurchases.sharedPurchases || ![userID isEqualToString:purchases.appUserID]) return;
+            if (!request.current()) return;
 
             RCCustomerInfo *latest = customer_info_for_user(userID);
             RCCustomerInfo *result = nil;
             if (!error && info) {
                 result = apply_customer_refresh(info, userID, atStart);
-            } else if (latest != atStart) {
-                result = latest;
-            } else if ([error.domain isEqualToString:RCPurchasesErrorCodeDomain] &&
-                       (error.code == RCNetworkError || error.code == RCOfflineConnectionError || error.code == RCAPIEndpointBlocked)) {
-                RCCustomerInfo *cached = purchases.cachedCustomerInfo;
-                if (cached) {
-                    result = latest && [cached.requestDate compare:latest.requestDate] != NSOrderedDescending
-                        ? latest : apply_customer_refresh(cached, userID, atStart);
-                } else if (latest.entitlements[eid].verification == RCVerificationResultVerifiedOnDevice) {
-                    // RevenueCat deliberately does not persist on-device results.
-                    result = latest;
+            } else {
+                bool network = [error.domain isEqualToString:RCPurchasesErrorCodeDomain] &&
+                    (error.code == RCNetworkError || error.code == RCOfflineConnectionError || error.code == RCAPIEndpointBlocked);
+                RCCustomerInfo *cached = network ? purchases.cachedCustomerInfo : nil;
+                bool onDevice = latest.entitlements[eid].verification == RCVerificationResultVerifiedOnDevice;
+                switch (customer_policy::fallback(latest != atStart, network, cached != nil, onDevice)) {
+                    case customer_policy::Fallback::memory:
+                        result = latest;
+                        break;
+                    case customer_policy::Fallback::cache:
+                        result = latest && [cached.requestDate compare:latest.requestDate] != NSOrderedDescending
+                            ? latest : apply_customer_refresh(cached, userID, atStart);
+                        break;
+                    case customer_policy::Fallback::none:
+                        break;
                 }
             }
             RCEntitlementInfo *ent = result.entitlements[eid];
@@ -851,21 +601,23 @@ bool GodotxRevenueCat::has_verified_entitlement(String entitlement_id) {
 }
 
 void GodotxRevenueCat::restore_purchases() {
-    [[RCPurchases sharedPurchases] restorePurchasesWithCompletion:^(RCCustomerInfo *info, NSError *error) {
-        if (info) remember_customer_info(info, RCPurchases.sharedPurchases.appUserID);
-
-        int count = info ? (int)info.entitlements.active.count : 0;
+    CustomerRequest request;
+    RCCustomerInfo *atStart = customer_info_for_user(request.userID);
+    [request.purchases restorePurchasesWithCompletion:^(RCCustomerInfo *response, NSError *error) {
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
         bool success = error == nil;
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (!request.current()) return;
+            RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
+            int count = (int)info.entitlements.active.count;
             Dictionary d;
             d["success"] = success;
             d["restored"] = count > 0;
             d["active_entitlements"] = count;
             d["error"] = err;
             if (success && info) {
-                godotx_revenuecat_add_primary_entitlement_fields(d, info, nil);
+                godotx_revenuecat_add_entitlements(d, info, nil);
             }
             godotx_revenuecat_emit_signal("restore_finished", d);
             if (success && info) {
@@ -1003,14 +755,18 @@ static void godotx_revenuecat_emit_purchase_result(bool cancelled, int entitleme
 }
 
 void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
+    CustomerRequest request;
+    RCCustomerInfo *atStart = customer_info_for_user(request.userID);
     NSString *oid = offering_id.is_empty() ? nil : @(offering_id.utf8().get_data());
     NSString *pkg_id = @(package_id.utf8().get_data());
 
-    [[RCPurchases sharedPurchases] getOfferingsWithCompletion:^(RCOfferings *offers, NSError *error) {
+    [request.purchases getOfferingsWithCompletion:^(RCOfferings *offers, NSError *error) {
+        if (!request.current()) return;
         if (error || !offers) {
             String err = error ? String::utf8(error.localizedDescription.UTF8String) : "offering_not_found";
 
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!request.current()) return;
                 godotx_revenuecat_emit_purchase_result(false, 0, err, "", "");
             });
             return;
@@ -1020,6 +776,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
 
         if (!off) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!request.current()) return;
                 godotx_revenuecat_emit_purchase_result(false, 0, "offering_not_found", "", "");
             });
             return;
@@ -1035,6 +792,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
 
         if (!pkg) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!request.current()) return;
                 godotx_revenuecat_emit_purchase_result(false, 0, "package_not_found", "", "");
             });
             return;
@@ -1045,14 +803,15 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
 
         // Purchasing the Package (not a re-resolved product id) is what carries the
         // store-side subscription option that purchase(String) cannot express.
-        [[RCPurchases sharedPurchases] purchasePackage:pkg withCompletion:^(RCStoreTransaction *tx, RCCustomerInfo *info, NSError *purchase_error, BOOL cancelled) {
-            if (info) remember_customer_info(info, RCPurchases.sharedPurchases.appUserID);
-            int count = info ? (int)info.entitlements.active.count : 0;
+        [request.purchases purchasePackage:pkg withCompletion:^(RCStoreTransaction *tx, RCCustomerInfo *response, NSError *purchase_error, BOOL cancelled) {
             String err = purchase_error ? String::utf8(purchase_error.localizedDescription.UTF8String) : "";
             String tid = tx && tx.transactionIdentifier ? String::utf8(tx.transactionIdentifier.UTF8String) : "";
             bool success = purchase_error == nil && !cancelled;
 
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!request.current()) return;
+                RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
+                int count = (int)info.entitlements.active.count;
                 Dictionary d;
                 d["cancelled"] = cancelled;
                 d["active_entitlements"] = count;
@@ -1060,7 +819,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
                 d["product_id"] = pid;
                 d["transaction_id"] = tid;
                 if (success && info) {
-                    godotx_revenuecat_add_primary_entitlement_fields(d, info, pid_string);
+                    godotx_revenuecat_add_entitlements(d, info, pid_string);
                 }
                 godotx_revenuecat_emit_signal("purchase_result", d);
                 if (success && info) {

@@ -18,14 +18,6 @@ import com.revenuecat.purchases.PurchasesConfiguration
 import com.revenuecat.purchases.PurchasesError
 import com.revenuecat.purchases.PurchasesErrorCode
 import com.revenuecat.purchases.VerificationResult
-import com.revenuecat.purchases.ads.events.types.AdDisplayedData
-import com.revenuecat.purchases.ads.events.types.AdFailedToLoadData
-import com.revenuecat.purchases.ads.events.types.AdFormat
-import com.revenuecat.purchases.ads.events.types.AdLoadedData
-import com.revenuecat.purchases.ads.events.types.AdMediatorName
-import com.revenuecat.purchases.ads.events.types.AdOpenedData
-import com.revenuecat.purchases.ads.events.types.AdRevenueData
-import com.revenuecat.purchases.ads.events.types.AdRevenuePrecision
 import com.revenuecat.purchases.getProductsWith
 import com.revenuecat.purchases.interfaces.GetStoreProductsCallback
 import com.revenuecat.purchases.interfaces.LogInCallback
@@ -41,6 +33,7 @@ import org.godotengine.godot.Godot
 import org.godotengine.godot.plugin.GodotPlugin
 import org.godotengine.godot.plugin.SignalInfo
 import org.godotengine.godot.plugin.UsedByGodot
+import java.util.concurrent.atomic.AtomicLong
 
 class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
@@ -50,6 +43,19 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     private var paywallReceiver: android.content.BroadcastReceiver? = null
 
+    private val accountGeneration = AtomicLong()
+
+    private inner class CustomerRequest {
+        val generation = accountGeneration.get()
+        val purchases = Purchases.sharedInstance
+        val userId = purchases.appUserID
+        val atStart = currentCustomerInfo
+
+        fun current() = Purchases.isConfigured && CustomerInfoPolicy.current(
+            generation, accountGeneration.get(), purchases === Purchases.sharedInstance, userId == purchases.appUserID
+        )
+    }
+
     private data class Snapshot(val userId: String, val info: CustomerInfo)
 
     @Volatile
@@ -58,31 +64,31 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
     private val currentCustomerInfo: CustomerInfo?
         get() = snapshot?.takeIf { Purchases.isConfigured && it.userId == Purchases.sharedInstance.appUserID }?.info
 
-    private fun rememberCustomerInfo(info: CustomerInfo) {
-        snapshot = Snapshot(Purchases.sharedInstance.appUserID, info)
+    private fun rememberCustomerInfo(info: CustomerInfo, userId: String) {
+        snapshot = Snapshot(userId, info)
     }
 
     // The SDK can deliver a refresh through both the listener and the request callback.
     // Keep the newer snapshot on both paths, including the value sent to Godot.
-    private fun applyRefresh(info: CustomerInfo, atStart: CustomerInfo?, cacheOnly: Boolean = false): CustomerInfo {
+    private fun applyRefresh(info: CustomerInfo, request: CustomerRequest, cacheOnly: Boolean = false): CustomerInfo {
         val latest = currentCustomerInfo
         if (latest != null) {
             val order = info.requestDate.compareTo(latest.requestDate)
             // Offline timestamps use the device clock, which can run ahead of the server.
             val replacingOffline = latest.entitlements.verification == VerificationResult.VERIFIED_ON_DEVICE &&
                 info.entitlements.verification != VerificationResult.VERIFIED_ON_DEVICE
-            if ((cacheOnly || latest !== atStart) && order <= 0) return latest
-            if (!replacingOffline && order < 0) return latest
+            if (CustomerInfoPolicy.keepLatest(order, cacheOnly || latest !== request.atStart, replacingOffline)) return latest
         }
-        rememberCustomerInfo(info)
+        rememberCustomerInfo(info, request.userId)
         return info
     }
 
     private fun activeForVerification(entitlement: EntitlementInfo?): Boolean {
-        if (entitlement?.isActive != true) return false
+        if (entitlement == null) return false
         val expiry = entitlement.expirationDate
-        return entitlement.verification != VerificationResult.VERIFIED_ON_DEVICE ||
-            expiry == null || expiry.time > System.currentTimeMillis()
+        return CustomerInfoPolicy.active(entitlement.isActive,
+            entitlement.verification == VerificationResult.VERIFIED_ON_DEVICE,
+            expiry != null && expiry.time <= System.currentTimeMillis())
     }
 
     override fun getPluginName(): String {
@@ -123,181 +129,12 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         return d
     }
 
-    private data class CommonAdData(
-        val networkName: String?,
-        val mediatorName: AdMediatorName,
-        val adFormat: AdFormat,
-        val placement: String?,
-        val adUnitId: String,
-        val impressionId: String
-    )
-
-    private inner class AdPayloadReader(private val method: String, private val data: Dictionary) {
-        var valid: Boolean = true
-            private set
-
-        private fun fail(field: String, error: String) {
-            valid = false
-            emitAdTrackingError(method, field, error)
-        }
-
-        fun requiredString(key: String): String? {
-            val value = data[key]
-            if (value == null) {
-                fail(key, "required")
-                return null
-            }
-            if (value !is String) {
-                fail(key, "invalid_type")
-                return null
-            }
-            val trimmed = value.trim()
-            if (trimmed.isEmpty()) {
-                fail(key, "required")
-                return null
-            }
-            return trimmed
-        }
-
-        fun optionalString(key: String): String? {
-            if (!data.containsKey(key)) {
-                return null
-            }
-            val value = data[key] ?: return null
-            if (value !is String) {
-                fail(key, "invalid_type")
-                return null
-            }
-            return value.trim().takeIf { it.isNotEmpty() }
-        }
-
-        fun requiredLong(key: String): Long? {
-            val value = data[key]
-            if (value == null) {
-                fail(key, "required_number")
-                return null
-            }
-            val parsed = parseStrictLong(value)
-            if (parsed == null) {
-                fail(key, "invalid_number")
-                return null
-            }
-            return parsed
-        }
-
-        fun optionalInt(key: String): Int? {
-            if (!data.containsKey(key)) {
-                return null
-            }
-            val value = data[key] ?: return null
-            val parsed = parseStrictLong(value)
-            if (parsed == null || parsed < Int.MIN_VALUE.toLong() || parsed > Int.MAX_VALUE.toLong()) {
-                fail(key, "invalid_number")
-                return null
-            }
-            return parsed.toInt()
-        }
-    }
-
-    private fun parseStrictLong(value: Any): Long? {
-        return when (value) {
-            is Int -> value.toLong()
-            is Long -> value
-            is Short -> value.toLong()
-            is Byte -> value.toLong()
-            is Float -> parseStrictDouble(value.toDouble())
-            is Double -> parseStrictDouble(value)
-            is String -> value.trim().toLongOrNull()
-            else -> null
-        }
-    }
-
-    private fun parseStrictDouble(value: Double): Long? {
-        if (!value.isFinite() || Math.floor(value) != value) {
-            return null
-        }
-        if (value < Long.MIN_VALUE.toDouble() || value >= 9.223372036854776E18) {
-            return null
-        }
-        return value.toLong()
-    }
-
-    private fun emitAdTrackingError(method: String, field: String, error: String) {
-        emitOnMain(
-            "ad_tracking_error",
-            dictOf("method" to method, "field" to field, "error" to error)
-        )
-    }
-
-    private fun parseMediatorName(value: String): AdMediatorName {
-        val trimmed = value.trim()
-        return when (trimmed.lowercase().replace("-", "_")) {
-            "ad_mob", "admob", "google_admob" -> AdMediatorName.AD_MOB
-            "app_lovin", "applovin", "app_lovin_max", "applovin_max" -> AdMediatorName.APP_LOVIN
-            "level_play", "levelplay", "ironsource_levelplay" -> AdMediatorName.LEVEL_PLAY
-            else -> AdMediatorName.fromString(trimmed)
-        }
-    }
-
-    private fun parseAdFormat(value: String): AdFormat {
-        val trimmed = value.trim()
-        return when (trimmed.lowercase().replace("-", "_")) {
-            "banner" -> AdFormat.BANNER
-            "interstitial" -> AdFormat.INTERSTITIAL
-            "rewarded" -> AdFormat.REWARDED
-            "rewarded_interstitial" -> AdFormat.REWARDED_INTERSTITIAL
-            "native" -> AdFormat.NATIVE
-            "app_open" -> AdFormat.APP_OPEN
-            "other" -> AdFormat.OTHER
-            else -> AdFormat.fromString(trimmed)
-        }
-    }
-
-    private fun parseRevenuePrecision(value: String): AdRevenuePrecision {
-        val trimmed = value.trim()
-        return when (trimmed.lowercase().replace("-", "_")) {
-            "exact" -> AdRevenuePrecision.EXACT
-            "estimated" -> AdRevenuePrecision.ESTIMATED
-            "publisher_defined", "publisherdefined" -> AdRevenuePrecision.PUBLISHER_DEFINED
-            "unknown" -> AdRevenuePrecision.UNKNOWN
-            else -> AdRevenuePrecision.fromString(trimmed)
-        }
-    }
-
-    private fun commonAdData(
-        reader: AdPayloadReader,
-        requireImpressionId: Boolean
-    ): CommonAdData? {
-        val mediatorName = reader.requiredString("mediator_name") ?: return null
-        val adFormat = parseAdFormat(reader.requiredString("ad_format") ?: return null)
-        val adUnitId = reader.requiredString("ad_unit_id") ?: return null
-        val impressionId = if (requireImpressionId) {
-            reader.requiredString("impression_id") ?: return null
-        } else {
-            reader.optionalString("impression_id") ?: ""
-        }
-        val networkName = reader.optionalString("network_name")
-        val placement = reader.optionalString("placement")
-        if (!reader.valid) {
-            return null
-        }
-
-        return CommonAdData(
-            networkName = networkName,
-            mediatorName = parseMediatorName(mediatorName),
-            adFormat = adFormat,
-            placement = placement,
-            adUnitId = adUnitId,
-            impressionId = impressionId
-        )
-    }
-
     private fun customerInfoDict(info: CustomerInfo): Dictionary {
         val d = Dictionary()
         d["active_entitlements"] = info.entitlements.active.size
         // Must stay String[]: Godot's JNI bridge converts it to PackedStringArray, a List would reach GDScript as an opaque JavaObject.
         d["active_ids"] = info.entitlements.active.keys.toTypedArray()
-        addPrimaryEntitlementFields(d, info)
+        addEntitlements(d, info)
         return d
     }
 
@@ -314,28 +151,21 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         return verification == VerificationResult.VERIFIED || verification == VerificationResult.VERIFIED_ON_DEVICE
     }
 
-    private fun addPrimaryEntitlementFields(result: Dictionary, info: CustomerInfo?, productId: String = "") {
-        val entitlements = info?.entitlements?.all ?: return
-        if (entitlements.isEmpty()) {
-            return
+    private fun addEntitlements(result: Dictionary, info: CustomerInfo, productId: String? = null) {
+        val all = Dictionary()
+        val entries = info.entitlements.all
+        for ((id, entitlement) in entries) {
+            all[id] = dictOf(
+                "active" to activeForVerification(entitlement),
+                "verification" to verificationString(entitlement.verification)
+            )
         }
-
-        val sorted = entitlements.entries.sortedBy { it.key }
-        val matching = if (productId.isNotEmpty()) {
-            sorted.firstOrNull { it.value.productIdentifier == productId }
-        } else {
-            null
-        }
-        val chosen = matching
-            ?: sorted.firstOrNull { it.value.isActive }
-            ?: sorted.firstOrNull()
-        if (chosen == null) {
-            return
-        }
-
-        result["entitlement_id"] = chosen.key
-        result["active"] = activeForVerification(chosen.value)
-        result["verification"] = verificationString(chosen.value.verification)
+        result["entitlements"] = all
+        val id = CustomerInfoPolicy.uniqueEntitlementId(entries, productId) { it.productIdentifier } ?: return
+        val entry = all[id] as Dictionary
+        result["entitlement_id"] = id
+        result["active"] = entry["active"]
+        result["verification"] = entry["verification"]
     }
 
     private fun emitVerifiedEntitlements(info: CustomerInfo) {
@@ -364,6 +194,11 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun initialize(api_key: String, user_id: String, debug: Boolean) {
+        initialize_with_options(api_key, user_id, debug, Dictionary())
+    }
+
+    @UsedByGodot
+    fun initialize_with_options(api_key: String, user_id: String, debug: Boolean, options: Dictionary) {
         val a = act() ?: return
 
         if (paywallReceiver == null) {
@@ -405,14 +240,17 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         }
         builder.entitlementVerificationMode(EntitlementVerificationMode.INFORMATIONAL)
 
-        builder.deviceIdentifierCollectionMode(DeviceIdentifierCollectionMode.MANUAL_ONLY)
+        if (options["manual_device_identifier_collection"] == true) {
+            builder.deviceIdentifierCollectionMode(DeviceIdentifierCollectionMode.MANUAL_ONLY)
+        }
+        accountGeneration.incrementAndGet()
         snapshot = null
         val purchases = Purchases.configure(builder.build())
 
         purchases.updatedCustomerInfoListener =
             UpdatedCustomerInfoListener { customerInfo ->
                 if (purchases !== Purchases.sharedInstance ||
-                    applyRefresh(customerInfo, currentCustomerInfo) !== customerInfo) return@UpdatedCustomerInfoListener
+                    applyRefresh(customerInfo, CustomerRequest()) !== customerInfo) return@UpdatedCustomerInfoListener
                 emitOnMain("customer_info_changed", customerInfoDict(customerInfo))
                 emitVerifiedEntitlements(customerInfo)
             }
@@ -439,30 +277,25 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         onFailure: (PurchasesError) -> Unit,
         onSuccess: (CustomerInfo) -> Unit
     ) {
-        val purchases = Purchases.sharedInstance
-        val userId = purchases.appUserID
-        val atStart = currentCustomerInfo
-        fun isCurrentUser() = Purchases.isConfigured && purchases === Purchases.sharedInstance &&
-            purchases.appUserID == userId
-
+        val request = CustomerRequest()
         fun fetch(fetchPolicy: CacheFetchPolicy) {
-            purchases.getCustomerInfo(fetchPolicy, object : ReceiveCustomerInfoCallback {
+            request.purchases.getCustomerInfo(fetchPolicy, object : ReceiveCustomerInfoCallback {
                 override fun onError(error: PurchasesError) {
-                    if (!isCurrentUser()) return
+                    if (!request.current()) return
                     val latest = currentCustomerInfo
-                    if (latest != null && latest !== atStart) {
-                        onSuccess(latest)
-                    } else if (fetchPolicy == CacheFetchPolicy.FETCH_CURRENT && error.code == PurchasesErrorCode.NetworkError) {
-                        // CACHE_ONLY checks RevenueCat's in-memory offline result before disk.
-                        fetch(CacheFetchPolicy.CACHE_ONLY)
-                    } else {
-                        onFailure(error)
+                    when (CustomerInfoPolicy.fallback(
+                        latest != null && latest !== request.atStart,
+                        fetchPolicy == CacheFetchPolicy.FETCH_CURRENT && error.code == PurchasesErrorCode.NetworkError
+                    )) {
+                        Fallback.MEMORY -> onSuccess(requireNotNull(latest))
+                        Fallback.CACHE -> fetch(CacheFetchPolicy.CACHE_ONLY)
+                        Fallback.NONE -> onFailure(error)
                     }
                 }
 
                 override fun onReceived(customerInfo: CustomerInfo) {
-                    if (!isCurrentUser()) return
-                    onSuccess(applyRefresh(customerInfo, atStart, fetchPolicy == CacheFetchPolicy.CACHE_ONLY))
+                    if (!request.current()) return
+                    onSuccess(applyRefresh(customerInfo, request, fetchPolicy == CacheFetchPolicy.CACHE_ONLY))
                 }
             })
         }
@@ -489,37 +322,42 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             return
         }
 
-        Purchases.sharedInstance.getProducts(listOf(pid), object : GetStoreProductsCallback {
+        val request = CustomerRequest()
+        request.purchases.getProducts(listOf(pid), object : GetStoreProductsCallback {
             override fun onError(error: PurchasesError) {
+                if (!request.current()) return
                 emitPurchaseResult(false, 0, error.message, pid, "")
             }
 
             override fun onReceived(storeProducts: List<StoreProduct>) {
+                if (!request.current()) return
                 if (storeProducts.isEmpty()) {
                     emitPurchaseResult(false, 0, "not_found", pid, "")
                     return
                 }
 
                 val params = PurchaseParams.Builder(a, storeProducts.first()).build()
-                Purchases.sharedInstance.purchase(params, purchaseCallback(pid))
+                request.purchases.purchase(params, purchaseCallback(request, pid))
             }
         })
     }
 
-    private fun purchaseCallback(productId: String) = object : PurchaseCallback {
+    private fun purchaseCallback(request: CustomerRequest, productId: String) = object : PurchaseCallback {
         override fun onError(error: PurchasesError, userCancelled: Boolean) {
+            if (!request.current()) return
             emitPurchaseResult(userCancelled, 0, error.message, productId, "")
         }
 
         override fun onCompleted(storeTransaction: StoreTransaction, customerInfo: CustomerInfo) {
-            rememberCustomerInfo(customerInfo)
+            if (!request.current()) return
+            val info = applyRefresh(customerInfo, request)
             emitPurchaseResult(
                 false,
-                customerInfo.entitlements.active.size,
+                info.entitlements.active.size,
                 "",
                 productId,
                 storeTransaction.orderId ?: "",
-                customerInfo
+                info
             )
         }
     }
@@ -540,7 +378,7 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         d["transaction_id"] = transactionId
         val appliedInfo = if (!cancelled && error.isEmpty()) customerInfo else null
         if (appliedInfo != null) {
-            addPrimaryEntitlementFields(d, appliedInfo, productId)
+            addEntitlements(d, appliedInfo, productId)
         }
         emitOnMain("purchase_result", d)
         if (appliedInfo != null) {
@@ -556,12 +394,15 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             return
         }
 
-        Purchases.sharedInstance.getOfferings(object : ReceiveOfferingsCallback {
+        val request = CustomerRequest()
+        request.purchases.getOfferings(object : ReceiveOfferingsCallback {
             override fun onError(error: PurchasesError) {
+                if (!request.current()) return
                 emitPurchaseResult(false, 0, error.message, "", "")
             }
 
             override fun onReceived(offerings: Offerings) {
+                if (!request.current()) return
                 val offering =
                     if (offering_id.isNotEmpty()) offerings.all[offering_id] else offerings.current
 
@@ -581,123 +422,29 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                 // Google Play base plan / subscriptionOption that purchase(String) cannot express.
                 val params = PurchaseParams.Builder(a, pkg).build()
 
-                Purchases.sharedInstance.purchase(params, purchaseCallback(pkg.product.id))
+                request.purchases.purchase(params, purchaseCallback(request, pkg.product.id))
             }
         })
     }
 
-    @UsedByGodot
-    fun track_ad_loaded(data: Dictionary) {
-        val reader = AdPayloadReader("track_ad_loaded", data)
-        val adData = commonAdData(reader, requireImpressionId = true) ?: return
-        if (!Purchases.isConfigured) {
-            return
-        }
-
-        Purchases.sharedInstance.adTracker.trackAdLoaded(
-            AdLoadedData(
-                networkName = adData.networkName,
-                mediatorName = adData.mediatorName,
-                adFormat = adData.adFormat,
-                placement = adData.placement,
-                adUnitId = adData.adUnitId,
-                impressionId = adData.impressionId
-            )
-        )
+    private val adTracking = AdTracking { method, field, error ->
+        emitOnMain("ad_tracking_error", dictOf("method" to method, "field" to field, "error" to error))
     }
 
     @UsedByGodot
-    fun track_ad_displayed(data: Dictionary) {
-        val reader = AdPayloadReader("track_ad_displayed", data)
-        val adData = commonAdData(reader, requireImpressionId = true) ?: return
-        if (!Purchases.isConfigured) {
-            return
-        }
-
-        Purchases.sharedInstance.adTracker.trackAdDisplayed(
-            AdDisplayedData(
-                networkName = adData.networkName,
-                mediatorName = adData.mediatorName,
-                adFormat = adData.adFormat,
-                placement = adData.placement,
-                adUnitId = adData.adUnitId,
-                impressionId = adData.impressionId
-            )
-        )
-    }
+    fun track_ad_loaded(data: Dictionary) = adTracking.trackAdLoaded(data)
 
     @UsedByGodot
-    fun track_ad_opened(data: Dictionary) {
-        val reader = AdPayloadReader("track_ad_opened", data)
-        val adData = commonAdData(reader, requireImpressionId = true) ?: return
-        if (!Purchases.isConfigured) {
-            return
-        }
-
-        Purchases.sharedInstance.adTracker.trackAdOpened(
-            AdOpenedData(
-                networkName = adData.networkName,
-                mediatorName = adData.mediatorName,
-                adFormat = adData.adFormat,
-                placement = adData.placement,
-                adUnitId = adData.adUnitId,
-                impressionId = adData.impressionId
-            )
-        )
-    }
+    fun track_ad_displayed(data: Dictionary) = adTracking.trackAdDisplayed(data)
 
     @UsedByGodot
-    fun track_ad_revenue(data: Dictionary) {
-        val reader = AdPayloadReader("track_ad_revenue", data)
-        val adData = commonAdData(reader, requireImpressionId = true) ?: return
-        val revenueMicros = reader.requiredLong("revenue_micros") ?: return
-        val currency = reader.requiredString("currency") ?: return
-        val precisionValue = reader.optionalString("precision")
-        if (!reader.valid) {
-            return
-        }
-        val precision = precisionValue?.let { parseRevenuePrecision(it) } ?: AdRevenuePrecision.UNKNOWN
-        if (!Purchases.isConfigured) {
-            return
-        }
-
-        Purchases.sharedInstance.adTracker.trackAdRevenue(
-            AdRevenueData(
-                networkName = adData.networkName,
-                mediatorName = adData.mediatorName,
-                adFormat = adData.adFormat,
-                placement = adData.placement,
-                adUnitId = adData.adUnitId,
-                impressionId = adData.impressionId,
-                revenueMicros = revenueMicros,
-                currency = currency,
-                precision = precision
-            )
-        )
-    }
+    fun track_ad_opened(data: Dictionary) = adTracking.trackAdOpened(data)
 
     @UsedByGodot
-    fun track_ad_failed_to_load(data: Dictionary) {
-        val reader = AdPayloadReader("track_ad_failed_to_load", data)
-        val adData = commonAdData(reader, requireImpressionId = false) ?: return
-        val mediatorErrorCode = reader.optionalInt("mediator_error_code")
-        if (!reader.valid) {
-            return
-        }
-        if (!Purchases.isConfigured) {
-            return
-        }
+    fun track_ad_revenue(data: Dictionary) = adTracking.trackAdRevenue(data)
 
-        Purchases.sharedInstance.adTracker.trackAdFailedToLoad(
-            AdFailedToLoadData(
-                mediatorName = adData.mediatorName,
-                adFormat = adData.adFormat,
-                placement = adData.placement,
-                adUnitId = adData.adUnitId,
-                mediatorErrorCode = mediatorErrorCode
-            )
-        )
-    }
+    @UsedByGodot
+    fun track_ad_failed_to_load(data: Dictionary) = adTracking.trackAdFailedToLoad(data)
 
     private fun emitRestoreFinished(
         success: Boolean,
@@ -713,7 +460,7 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         )
         val appliedInfo = if (success) customerInfo else null
         if (appliedInfo != null) {
-            addPrimaryEntitlementFields(d, appliedInfo)
+            addEntitlements(d, appliedInfo)
         }
         emitOnMain("restore_finished", d)
         if (appliedInfo != null) {
@@ -723,13 +470,16 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun restore_purchases() {
-        Purchases.sharedInstance.restorePurchasesWith(
+        val request = CustomerRequest()
+        request.purchases.restorePurchasesWith(
             onError = { error ->
-                emitRestoreFinished(false, 0, error.message)
+                if (request.current()) emitRestoreFinished(false, 0, error.message)
             },
             onSuccess = { customerInfo ->
-                rememberCustomerInfo(customerInfo)
-                emitRestoreFinished(true, customerInfo.entitlements.active.size, "", customerInfo)
+                if (request.current()) {
+                    val info = applyRefresh(customerInfo, request)
+                    emitRestoreFinished(true, info.entitlements.active.size, "", info)
+                }
             }
         )
     }
@@ -832,11 +582,14 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun login(user_id: String) {
-        Purchases.sharedInstance.logIn(
+        val generation = accountGeneration.incrementAndGet()
+        val purchases = Purchases.sharedInstance
+        purchases.logIn(
             user_id,
             object : LogInCallback {
 
                 override fun onError(error: PurchasesError) {
+                    if (generation != accountGeneration.get() || purchases !== Purchases.sharedInstance) return
                     emitOnMain(
                         "login_finished",
                         dictOf("success" to false, "error" to error.message)
@@ -844,7 +597,8 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                 }
 
                 override fun onReceived(customerInfo: CustomerInfo, created: Boolean) {
-                    rememberCustomerInfo(customerInfo)
+                    if (generation != accountGeneration.get() || purchases !== Purchases.sharedInstance) return
+                    rememberCustomerInfo(customerInfo, purchases.appUserID)
                     emitOnMain(
                         "login_finished",
                         dictOf(
@@ -861,9 +615,12 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun logout() {
-        Purchases.sharedInstance.logOut(
+        val generation = accountGeneration.incrementAndGet()
+        val purchases = Purchases.sharedInstance
+        purchases.logOut(
             object : ReceiveCustomerInfoCallback {
                 override fun onError(error: PurchasesError) {
+                    if (generation != accountGeneration.get() || purchases !== Purchases.sharedInstance) return
                     emitOnMain(
                         "logout_finished",
                         dictOf("success" to false, "error" to error.message)
@@ -871,7 +628,8 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                 }
 
                 override fun onReceived(customerInfo: CustomerInfo) {
-                    rememberCustomerInfo(customerInfo)
+                    if (generation != accountGeneration.get() || purchases !== Purchases.sharedInstance) return
+                    rememberCustomerInfo(customerInfo, purchases.appUserID)
                     emitOnMain(
                         "logout_finished",
                         dictOf(

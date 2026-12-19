@@ -31,7 +31,10 @@ android {
 }
 
 dependencies {
-    compileOnly("org.godotengine:godot:4.8.0.stable")
+    testImplementation("junit:junit:4.13.2")
+    val godot = "org.godotengine:godot:4.8.0.stable"
+    compileOnly(godot)
+    testImplementation(godot)
 
     // RevenueCat
     implementation("com.revenuecat.purchases:purchases:11.9.0")
