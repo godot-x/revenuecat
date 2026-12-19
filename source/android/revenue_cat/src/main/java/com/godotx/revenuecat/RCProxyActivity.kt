@@ -68,6 +68,7 @@ class RCProxyActivity : ComponentActivity(), PaywallResultHandler {
 
     private fun emitBroadcast(status: String, reason: String = "") {
         val i = Intent("RC_PAYWALL_RESULT")
+        i.setPackage(packageName)
         i.putExtra("status", status)
         if (reason.isNotEmpty()) i.putExtra("reason", reason)
         sendBroadcast(i)

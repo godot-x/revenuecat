@@ -24,11 +24,18 @@ public:
     void logout();
     void is_subscriber();
     bool has_entitlement(String entitlement_id);
+    bool has_verified_entitlement(String entitlement_id);
     void check_entitlement(String entitlement_id);
+    void check_verified_entitlement(String entitlement_id);
     void present_paywall(String offering_id);
     void restore_purchases();
     void show_manage_subscriptions();
     void set_attributes(Dictionary attributes);
+    void track_ad_loaded(Dictionary data);
+    void track_ad_displayed(Dictionary data);
+    void track_ad_opened(Dictionary data);
+    void track_ad_revenue(Dictionary data);
+    void track_ad_failed_to_load(Dictionary data);
 
     GodotxRevenueCat();
     ~GodotxRevenueCat();

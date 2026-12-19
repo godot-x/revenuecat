@@ -14,6 +14,8 @@ targets:
         PRODUCT_NAME: GodotxRevenueCat
         PRODUCT_MODULE_NAME: GodotxRevenueCat
         CLANG_ENABLE_MODULES: YES
+        SWIFT_VERSION: "5.0"
+        DEFINES_MODULE: YES
         CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
         CLANG_CXX_LIBRARY: "libc++"
         GCC_SYMBOLS_PRIVATE_EXTERN: NO

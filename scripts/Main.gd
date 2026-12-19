@@ -2,6 +2,7 @@ extends Control
 
 const REVENUECAT_PLUGIN_NAME = "GodotxRevenueCat"
 var revenuecat = null
+var sdk_initialized := false
 
 @onready var api_key_edit = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/ApiKeyEdit
 @onready var user_id_edit = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/UserIdEdit
@@ -17,6 +18,15 @@ var revenuecat = null
 # =======================================================
 # UTILS
 # =======================================================
+
+func require_initialized() -> bool:
+	if revenuecat == null:
+		return false
+	if not sdk_initialized:
+		log_message("⚠️ Initialize RevenueCat first")
+		return false
+	return true
+
 
 func get_api_key() -> String:
 	var os_name := OS.get_name()
@@ -83,8 +93,10 @@ func connect_signals() -> void:
 	revenuecat.logout_finished.connect(_on_logout_finished)
 	revenuecat.subscriber.connect(_on_subscriber_result)
 	revenuecat.entitlement.connect(_on_entitlement_result)
+	revenuecat.verified_entitlement.connect(_on_verified_entitlement_result)
 	revenuecat.paywall_result.connect(_on_paywall_result)
 	revenuecat.restore_finished.connect(_on_restore_finished)
+	revenuecat.ad_tracking_error.connect(_on_ad_tracking_error)
 
 	if revenuecat.has_signal("manage_subscriptions_finished"):
 		revenuecat.manage_subscriptions_finished.connect(_on_manage_subscriptions_finished)
@@ -109,18 +121,19 @@ func _on_initialize_pressed():
 		return
 
 	revenuecat.initialize(api_key, user_id, debug_mode)
+	sdk_initialized = true
 	log_message("➡️ initialize(api_key=%s, user_id=%s)" % [api_key, user_id])
 
 
 func _on_get_customer_info_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 	revenuecat.get_customer_info()
 	log_message("➡️ get_customer_info()")
 
 
 func _on_purchase_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 
 	var product_id = purchases_product_id_edit.text.strip_edges()
@@ -133,14 +146,14 @@ func _on_purchase_pressed():
 
 
 func _on_fetch_offerings_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 	revenuecat.fetch_offerings()
 	log_message("➡️ fetch_offerings()")
 
 
 func _on_fetch_products_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 
 	var ids_text = fetch_products_ids_edit.text.strip_edges()
@@ -157,7 +170,7 @@ func _on_fetch_products_pressed():
 
 
 func _on_login_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 
 	var uid = login_user_id_edit.text.strip_edges()
@@ -170,21 +183,21 @@ func _on_login_pressed():
 
 
 func _on_logout_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 	revenuecat.logout()
 	log_message("➡️ logout()")
 
 
 func _on_is_subscriber_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 	revenuecat.is_subscriber()
 	log_message("➡️ is_subscriber()")
 
 
 func _on_has_entitlement_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 
 	var eid = has_entitlement_id_edit.text.strip_edges()
@@ -197,7 +210,7 @@ func _on_has_entitlement_pressed():
 
 
 func _on_check_entitlement_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 
 	var eid = has_entitlement_id_edit.text.strip_edges()
@@ -209,8 +222,81 @@ func _on_check_entitlement_pressed():
 	log_message("➡️ check_entitlement(%s)" % eid)
 
 
+func _on_has_verified_entitlement_pressed():
+	if not require_initialized():
+		return
+
+	var eid = has_entitlement_id_edit.text.strip_edges()
+	if eid.is_empty():
+		log_message("⚠️ Entitlement ID required")
+		return
+
+	var result = revenuecat.has_verified_entitlement(eid)
+	log_message("➡️ has_verified_entitlement(%s) = %s" % [eid, result])
+
+
+func _on_check_verified_entitlement_pressed():
+	if not require_initialized():
+		return
+
+	var eid = has_entitlement_id_edit.text.strip_edges()
+	if eid.is_empty():
+		log_message("⚠️ Entitlement ID required")
+		return
+
+	revenuecat.check_verified_entitlement(eid)
+	log_message("➡️ check_verified_entitlement(%s)" % eid)
+
+
+func get_sample_ad_payload() -> Dictionary:
+	var impression_id := "godot_sample_%s" % Time.get_ticks_msec()
+	return {
+		"network_name": "Google Ads",
+		"mediator_name": "ad_mob",
+		"ad_format": "rewarded",
+		"placement": "bonus_coins_rewarded",
+		"ad_unit_id": "ca-app-pub-3940256099942544/5224354917",
+		"impression_id": impression_id
+	}
+
+
+func _on_track_sample_ad_events_pressed() -> void:
+	if not require_initialized():
+		return
+
+	var data := get_sample_ad_payload()
+	revenuecat.track_ad_loaded(data)
+	revenuecat.track_ad_displayed(data)
+	revenuecat.track_ad_opened(data)
+
+	var revenue_data := data.duplicate()
+	revenue_data["revenue_micros"] = 1500
+	revenue_data["currency"] = "USD"
+	revenue_data["precision"] = "estimated"
+	revenuecat.track_ad_revenue(revenue_data)
+
+	log_message("➡️ tracked sample ad loaded/displayed/opened/revenue")
+	log_message(dict_to_string(revenue_data))
+
+
+func _on_track_sample_ad_failed_to_load_pressed() -> void:
+	if not require_initialized():
+		return
+
+	var data := {
+		"mediator_name": "ad_mob",
+		"ad_format": "rewarded",
+		"placement": "bonus_coins_rewarded",
+		"ad_unit_id": "ca-app-pub-3940256099942544/5224354917",
+		"mediator_error_code": 3
+	}
+	revenuecat.track_ad_failed_to_load(data)
+	log_message("➡️ track_ad_failed_to_load()")
+	log_message(dict_to_string(data))
+
+
 func _on_present_paywall_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 	var off_id = paywall_offering_id_edit.text.strip_edges()
 	revenuecat.present_paywall(off_id)
@@ -218,14 +304,14 @@ func _on_present_paywall_pressed():
 
 
 func _on_restore_purchases_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 	revenuecat.restore_purchases()
 	log_message("➡️ restore_purchases()")
 
 
 func _on_manage_subscriptions_pressed():
-	if revenuecat == null:
+	if not require_initialized():
 		return
 	if not revenuecat.has_method("show_manage_subscriptions"):
 		log_message("⚠️ show_manage_subscriptions() not available on this platform")
@@ -316,6 +402,16 @@ func _on_subscriber_result(value):
 func _on_entitlement_result(ent_id, active):
 	log_message("🔔 SIGNAL: entitlement")
 	log_message("   %s active: %s" % [ent_id, active])
+
+
+func _on_verified_entitlement_result(entitlement_id: String, active: bool, verification: String) -> void:
+	log_message("🔔 SIGNAL: verified_entitlement")
+	log_message("   %s active: %s verification: %s" % [entitlement_id, active, verification])
+
+
+func _on_ad_tracking_error(data: Dictionary) -> void:
+	log_message("🔔 SIGNAL: ad_tracking_error")
+	log_message(dict_to_string(data))
 
 
 func _on_paywall_result(data):
