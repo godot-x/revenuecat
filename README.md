@@ -40,7 +40,7 @@ This project provides a native RevenueCat plugin for Godot, built as a fully int
 
 | Component | Version |
 |-----------|---------|
-| Godot | 4.7‑stable |
+| Godot | 4.8‑stable |
 | RevenueCat iOS SDK | 5.81.1 |
 | RevenueCat Android SDK | 10.14.1 |
 | Kotlin | 2.4.10 |
