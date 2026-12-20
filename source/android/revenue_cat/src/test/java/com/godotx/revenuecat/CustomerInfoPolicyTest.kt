@@ -4,26 +4,68 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CustomerInfoPolicyTest {
-    @Test fun pendingOperationRequiresSameAccountAndSdk() {
-        assertTrue(CustomerInfoPolicy.current(1, 1, true, true))
-        assertFalse(CustomerInfoPolicy.current(1, 1, true, false))
-        assertFalse(CustomerInfoPolicy.current(1, 1, false, true))
-        // The user switched away and back before the purchase completed.
-        assertFalse(CustomerInfoPolicy.current(1, 3, true, true))
+    private data class Info(val date: Int, val active: Boolean, val offline: Boolean = false)
+    private val store = SnapshotStore<Info>({ a, b -> a.date.compareTo(b.date) }, { it.offline })
+
+    @Test fun switchingAwayAndBackCancelsPendingCallbacks() {
+        val pending = store.Refresh("a")
+        assertTrue(pending.current(true, true))
+        assertFalse(pending.current(false, true))
+        assertFalse(pending.current(true, false))
+        store.invalidate()
+        store.set(Info(1, true), "b")
+        assertNull(store.read("a"))
+        store.invalidate()
+        val returned = Info(2, false)
+        store.set(returned, "a")
+        assertFalse(pending.current(true, true))
+        assertSame(returned, store.read("a"))
+        assertTrue(store.Refresh("a").current(true, true))
     }
 
     @Test fun lateRefreshCannotUndoPurchaseOrRevocation() {
-        for (purchased in listOf(true, false)) {
-            val stale = !purchased
-            for (order in listOf(-1, 0)) {
-                val keep = CustomerInfoPolicy.keepLatest(order, interveningUpdate = true, replacingOffline = false)
-                assertEquals(purchased, if (keep) purchased else stale)
+        for (active in listOf(true, false)) {
+            for (date in listOf(1, 2)) {
+                store.set(Info(0, !active), "a")
+                val pending = store.Refresh("a")
+                val update = Info(2, active)
+                store.Refresh("a").receive(update)
+                assertEquals(Fallback.MEMORY, pending.failure(true))
+                assertSame(update, pending.receive(Info(date, !active)))
+                assertSame(update, store.read("a"))
             }
         }
-        assertTrue(CustomerInfoPolicy.keepLatest(-1, false, false))
-        assertFalse(CustomerInfoPolicy.keepLatest(1, true, false))
-        // A server response can replace an offline result despite device clock skew.
-        assertFalse(CustomerInfoPolicy.keepLatest(-1, false, true))
+    }
+
+    @Test fun serverCanReplaceFastDeviceClockButCacheCannot() {
+        val offline = Info(10, true, offline = true)
+        store.Refresh("a").receive(offline)
+        val pending = store.Refresh("a")
+        assertEquals(Fallback.CACHE, pending.failure(true))
+        assertSame(offline, pending.receive(Info(5, false)))
+        val live = Info(6, false)
+        assertSame(live, store.Refresh("a").receive(live))
+        assertSame(live, store.read("a"))
+    }
+
+    @Test fun manualCollectionRequiresAnExactBooleanOption() {
+        val key = "manual_device_identifier_collection"
+        assertEquals(false, CustomerInfoPolicy.manualCollection(emptyMap<String, Any>()))
+        for (value in listOf(true, false)) assertEquals(value, CustomerInfoPolicy.manualCollection(mapOf(key to value)))
+        assertNull(CustomerInfoPolicy.manualCollection(mapOf("typo" to true)))
+        assertNull(CustomerInfoPolicy.manualCollection(mapOf(key to "true")))
+        assertNull(CustomerInfoPolicy.manualCollection(mapOf(key to 1)))
+        assertNull(CustomerInfoPolicy.manualCollection(mapOf(key to false, "typo" to true)))
+    }
+
+    @Test fun subscriptionMatchesBasePlanWithoutGuessing() {
+        val plans = mapOf("basic" to "monthly", "plus" to "yearly")
+        fun select(id: String) = CustomerInfoPolicy.uniqueEntitlementId(plans, id, { it }) { "sub" }
+        assertEquals("basic", select("sub:monthly"))
+        assertNull(select("sub:weekly"))
+        assertNull(select("sub"))
+        assertNull(select("other:monthly"))
+        assertEquals("basic", CustomerInfoPolicy.uniqueEntitlementId(mapOf("basic" to "sub"), "sub:monthly") { it })
     }
 
     @Test fun onDeviceExpirationDoesNotOverrideServerGracePeriods() {
@@ -45,9 +87,9 @@ class CustomerInfoPolicyTest {
     }
 
     @Test fun networkFailureUsesSdkCacheOnlyOnce() {
-        assertEquals(Fallback.MEMORY, CustomerInfoPolicy.fallback(true, true))
-        assertEquals(Fallback.CACHE, CustomerInfoPolicy.fallback(false, true))
-        // A cache miss or a verification error must not start another fetch.
-        assertEquals(Fallback.NONE, CustomerInfoPolicy.fallback(false, false))
+        val pending = store.Refresh("a")
+        assertEquals(Fallback.CACHE, pending.failure(true))
+        assertEquals(Fallback.NONE, pending.failure(true))
+        assertEquals(Fallback.NONE, store.Refresh("a").failure(false))
     }
 }

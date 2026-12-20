@@ -1,7 +1,7 @@
 #import "godotx_revenuecat.h"
 #import "godotx_revenuecat_paywall_delegate.h"
 #import <Foundation/Foundation.h>
-#include <atomic>
+
 #include "customer_info_policy.h"
 
 @import RevenueCat;
@@ -127,48 +127,50 @@ static void godotx_revenuecat_emit_verified_entitlements(RCCustomerInfo *info) {
 
 static GodotxRevenueCatDelegate *s_delegate = nullptr;
 static GodotxRevenueCatPaywallDelegate *pw_delegate = nullptr;
-static RCCustomerInfo *currentCustomerInfo = nullptr;
-
-static NSString *currentCustomerUserID = nil;
-static std::atomic<uint64_t> accountGeneration{0};
+static customer_policy::SnapshotStore<RCCustomerInfo *, NSString *> snapshots;
 
 // Capture before product lookup. A login followed by logout can return to the
 // same ID, so checking only the ID at completion is insufficient.
 struct CustomerRequest {
-    uint64_t generation = accountGeneration.load();
+    uint64_t generation = snapshots.begin();
     RCPurchases *purchases = RCPurchases.sharedPurchases;
     NSString *userID = purchases.appUserID;
 
     bool current() const {
-        return RCPurchases.isConfigured && customer_policy::current(
-            generation, accountGeneration.load(), purchases == RCPurchases.sharedPurchases,
+        return RCPurchases.isConfigured && snapshots.accepts(
+            generation, purchases == RCPurchases.sharedPurchases,
             [userID isEqualToString:purchases.appUserID]);
     }
 };
 
 static RCCustomerInfo *customer_info_for_user(NSString *userID) {
-    return [currentCustomerUserID isEqualToString:userID] ? currentCustomerInfo : nil;
+    return snapshots.read(userID, [](NSString *a, NSString *b) { return [a isEqualToString:b]; });
 }
 
-static void remember_customer_info(RCCustomerInfo *info, NSString *userID) {
-    currentCustomerUserID = userID;
-    currentCustomerInfo = info;
-}
-
-// A refresh can also reach the SDK delegate before its completion. Reject older
-// snapshots on both paths and prefer an intervening update when timestamps tie.
 static RCCustomerInfo *apply_customer_refresh(RCCustomerInfo *info, NSString *userID, RCCustomerInfo *atStart) {
-    RCCustomerInfo *latest = customer_info_for_user(userID);
-    if (latest) {
-        NSComparisonResult order = [info.requestDate compare:latest.requestDate];
-        // Offline results use the device clock. A subsequent live server response
-        // must be able to supersede them even if the device clock runs ahead.
-        bool replacingOffline = latest.entitlements.verification == RCVerificationResultVerifiedOnDevice &&
-                                info.entitlements.verification != RCVerificationResultVerifiedOnDevice;
-        if (customer_policy::keep_latest(order, latest != atStart, replacingOffline)) return latest;
+    return snapshots.apply(info, userID, customer_info_for_user(userID), atStart,
+        [](RCCustomerInfo *a, RCCustomerInfo *b) { return [a.requestDate compare:b.requestDate]; },
+        [](RCCustomerInfo *value) { return value.entitlements.verification == RCVerificationResultVerifiedOnDevice; });
+}
+
+// A cancelled check carries no access decision for the new account.
+static void cancel_check(const char *method, String id) {
+    godotx_revenuecat_emit_signal("customer_request_cancelled", String(method), id, String("account_changed"));
+}
+
+static void account_changed(const char *signal) {
+    Dictionary result;
+    result["error"] = "account_changed";
+    if (String(signal) == "purchase_result") {
+        result["cancelled"] = false;
+        result["product_id"] = "";
+        result["transaction_id"] = "";
+    } else {
+        result["success"] = false;
+        if (String(signal) == "restore_finished") result["restored"] = false;
     }
-    remember_customer_info(info, userID);
-    return info;
+    if (String(signal) == "purchase_result" || String(signal) == "restore_finished") result["active_entitlements"] = 0;
+    godotx_revenuecat_emit_signal(signal, result);
 }
 
 - (void)purchases:(RCPurchases *)purchases receivedUpdatedCustomerInfo:(RCCustomerInfo *)info {
@@ -195,18 +197,16 @@ GodotxRevenueCat::GodotxRevenueCat() {
         ERR_FAIL_MSG("Instance already exists");
     }
     instance = this;
-    currentCustomerInfo = nullptr;
-    currentCustomerUserID = nil;
+    snapshots.set(nil, nil);
 }
 
 GodotxRevenueCat::~GodotxRevenueCat() {
-    ++accountGeneration;
+    snapshots.invalidate();
     if (instance == this) {
         instance = nullptr;
     }
     
-    currentCustomerInfo = nullptr;
-    currentCustomerUserID = nil;
+    snapshots.set(nil, nil);
 }
 
 void GodotxRevenueCat::_bind_methods() {
@@ -217,6 +217,7 @@ void GodotxRevenueCat::_bind_methods() {
     ADD_SIGNAL(MethodInfo("products", PropertyInfo(Variant::DICTIONARY, "data")));
     ADD_SIGNAL(MethodInfo("login_finished", PropertyInfo(Variant::DICTIONARY, "data")));
     ADD_SIGNAL(MethodInfo("logout_finished", PropertyInfo(Variant::DICTIONARY, "data")));
+    ADD_SIGNAL(MethodInfo("customer_request_cancelled", PropertyInfo(Variant::STRING, "method"), PropertyInfo(Variant::STRING, "entitlement_id"), PropertyInfo(Variant::STRING, "reason")));
     ADD_SIGNAL(MethodInfo("subscriber", PropertyInfo(Variant::BOOL, "value")));
     ADD_SIGNAL(MethodInfo("entitlement", PropertyInfo(Variant::STRING, "id"), PropertyInfo(Variant::BOOL, "active")));
     ADD_SIGNAL(MethodInfo("verified_entitlement", PropertyInfo(Variant::STRING, "entitlement_id"), PropertyInfo(Variant::BOOL, "active"), PropertyInfo(Variant::STRING, "verification")));
@@ -255,7 +256,7 @@ void GodotxRevenueCat::initialize(String api_key, String user_id, bool debug) {
 }
 
 void GodotxRevenueCat::initialize_with_options(String api_key, String user_id, bool debug, Dictionary options) {
-    ++accountGeneration;
+    snapshots.invalidate();
     if (debug) {
         RCPurchases.logLevel = RCLogLevelDebug;
     } else {
@@ -266,14 +267,17 @@ void GodotxRevenueCat::initialize_with_options(String api_key, String user_id, b
     NSString *uid = user_id.is_empty() ? nil : @(user_id.utf8().get_data());
     
     // Reset before attaching the delegate: RCPurchases delivers its cached CustomerInfo to a new delegate synchronously, so clearing afterwards would discard it.
-    currentCustomerInfo = nullptr;
-    currentCustomerUserID = nil;
+    snapshots.set(nil, nil);
     
     RCConfigurationBuilder *builder = [[RCConfigurationBuilder alloc] initWithAPIKey:api];
     builder = [builder withAppUserID:uid];
     builder = [builder withEntitlementVerificationMode:RCEntitlementVerificationModeInformational];
-    Variant manual = options.get("manual_device_identifier_collection", false);
-    if (manual.get_type() == Variant::BOOL && (bool)manual) {
+    Variant manual = options.get("manual_device_identifier_collection", Variant());
+    bool invalid = !options.is_empty() && (options.size() != 1 || manual.get_type() != Variant::BOOL);
+    if (invalid) {
+        ERR_PRINT("RevenueCat expects manual_device_identifier_collection as a bool. Using manual collection.");
+    }
+    if (invalid || (manual.get_type() == Variant::BOOL && (bool)manual)) {
         builder = [builder withDeviceIdentifierCollectionMode:RCDeviceIdentifierCollectionMode.manualOnly];
     }
     [RCPurchases configureWithConfigurationBuilder:builder];
@@ -291,12 +295,12 @@ void GodotxRevenueCat::get_customer_info() {
     NSString *userID = request.userID;
     RCCustomerInfo *atStart = customer_info_for_user(userID);
     [purchases getCustomerInfoWithCompletion:^(RCCustomerInfo *response, NSError *error) {
-        if (!request.current()) return;
+        if (!request.current()) return account_changed("customer_info");
         RCCustomerInfo *info = response ? apply_customer_refresh(response, userID, atStart) : nil;
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!request.current()) return;
+            if (!request.current()) return account_changed("customer_info");
             RCCustomerInfo *latest = info ? customer_info_for_user(userID) : nil;
             Dictionary d = godotx_customer_info_dict(latest);
             if (error) d["error"] = err;
@@ -314,10 +318,10 @@ void GodotxRevenueCat::purchase(String pid) {
     NSString *productId = @(pid.utf8().get_data());
     
     [request.purchases getProductsWithIdentifiers:@[productId] completion:^(NSArray<RCStoreProduct *> *products) {
-        if (!request.current()) return;
+        if (!request.current()) return account_changed("purchase_result");
         if (products.count == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return;
+                if (!request.current()) return account_changed("purchase_result");
                 Dictionary d;
                 d["cancelled"] = false;
                 d["active_entitlements"] = 0;
@@ -337,7 +341,7 @@ void GodotxRevenueCat::purchase(String pid) {
             bool success = error == nil && !cancelled;
             
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return;
+                if (!request.current()) return account_changed("purchase_result");
                 RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
                 int count = (int)info.entitlements.active.count;
                 Dictionary d;
@@ -457,19 +461,19 @@ void GodotxRevenueCat::fetch_products(Array ids) {
 }
 
 void GodotxRevenueCat::login(String user_id) {
-    const uint64_t generation = ++accountGeneration;
+    const uint64_t generation = snapshots.invalidate();
     NSString *uid = @(user_id.utf8().get_data());
     
     [[RCPurchases sharedPurchases] logIn:uid completion:^(RCCustomerInfo *info, BOOL created, NSError *error) {
-        if (generation != accountGeneration.load()) return;
+        if (generation != snapshots.begin()) return account_changed("login_finished");
         NSString *userID = RCPurchases.sharedPurchases.appUserID;
-        if (info && !error) remember_customer_info(info, userID);
+        if (info && !error) snapshots.set(info, userID);
         int count = info ? (int)info.entitlements.active.count : 0;
         bool success = error == nil;
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
         
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (generation != accountGeneration.load() || ![userID isEqualToString:RCPurchases.sharedPurchases.appUserID]) return;
+            if (generation != snapshots.begin() || ![userID isEqualToString:RCPurchases.sharedPurchases.appUserID]) return account_changed("login_finished");
             Dictionary d;
             d["success"] = success;
             d["created"] = created;
@@ -484,17 +488,17 @@ void GodotxRevenueCat::login(String user_id) {
 }
 
 void GodotxRevenueCat::logout() {
-    const uint64_t generation = ++accountGeneration;
+    const uint64_t generation = snapshots.invalidate();
     [[RCPurchases sharedPurchases] logOutWithCompletion:^(RCCustomerInfo *info, NSError *error) {
-        if (generation != accountGeneration.load()) return;
+        if (generation != snapshots.begin()) return account_changed("logout_finished");
         NSString *userID = RCPurchases.sharedPurchases.appUserID;
-        if (info && !error) remember_customer_info(info, userID);
+        if (info && !error) snapshots.set(info, userID);
         int count = info ? (int)info.entitlements.active.count : 0;
         bool success = error == nil;
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
         
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (generation != accountGeneration.load() || ![userID isEqualToString:RCPurchases.sharedPurchases.appUserID]) return;
+            if (generation != snapshots.begin() || ![userID isEqualToString:RCPurchases.sharedPurchases.appUserID]) return account_changed("logout_finished");
             Dictionary d;
             d["success"] = success;
             if (error) d["error"] = err;
@@ -508,8 +512,10 @@ void GodotxRevenueCat::logout() {
 }
 
 void GodotxRevenueCat::is_subscriber() {
-    bool active = RCPurchases.isConfigured && customer_info_for_user(RCPurchases.sharedPurchases.appUserID).entitlements.active.count > 0;
+    const uint64_t generation = snapshots.begin();
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (generation != snapshots.begin()) return cancel_check("is_subscriber", String());
+        bool active = RCPurchases.isConfigured && customer_info_for_user(RCPurchases.sharedPurchases.appUserID).entitlements.active.count > 0;
         godotx_revenuecat_emit_signal("subscriber", active);
     });
 }
@@ -522,7 +528,7 @@ void GodotxRevenueCat::check_entitlement(String entitlement_id) {
     NSString *userID = request.userID;
     RCCustomerInfo *atStart = customer_info_for_user(userID);
     [purchases getCustomerInfoWithCompletion:^(RCCustomerInfo *response, NSError *error) {
-        if (!request.current()) return;
+        if (!request.current()) return cancel_check("check_entitlement", entitlement_id);
         RCCustomerInfo *info = response ? apply_customer_refresh(response, userID, atStart) : nil;
         bool active = false;
         
@@ -532,7 +538,7 @@ void GodotxRevenueCat::check_entitlement(String entitlement_id) {
         }
         
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!request.current()) return;
+            if (!request.current()) return cancel_check("check_entitlement", entitlement_id);
             godotx_revenuecat_emit_signal("entitlement", entitlement_id, active);
         });
     }];
@@ -560,7 +566,7 @@ void GodotxRevenueCat::check_verified_entitlement(String entitlement_id) {
     [purchases getCustomerInfoWithFetchPolicy:RCCacheFetchPolicyFetchCurrent completion:^(RCCustomerInfo *info, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             // A response for a previous account must not change the current user's access.
-            if (!request.current()) return;
+            if (!request.current()) return cancel_check("check_verified_entitlement", entitlement_id);
 
             RCCustomerInfo *latest = customer_info_for_user(userID);
             RCCustomerInfo *result = nil;
@@ -608,7 +614,7 @@ void GodotxRevenueCat::restore_purchases() {
         bool success = error == nil;
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!request.current()) return;
+            if (!request.current()) return account_changed("restore_finished");
             RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
             int count = (int)info.entitlements.active.count;
             Dictionary d;
@@ -761,12 +767,12 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
     NSString *pkg_id = @(package_id.utf8().get_data());
 
     [request.purchases getOfferingsWithCompletion:^(RCOfferings *offers, NSError *error) {
-        if (!request.current()) return;
+        if (!request.current()) return account_changed("purchase_result");
         if (error || !offers) {
             String err = error ? String::utf8(error.localizedDescription.UTF8String) : "offering_not_found";
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return;
+                if (!request.current()) return account_changed("purchase_result");
                 godotx_revenuecat_emit_purchase_result(false, 0, err, "", "");
             });
             return;
@@ -776,7 +782,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
 
         if (!off) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return;
+                if (!request.current()) return account_changed("purchase_result");
                 godotx_revenuecat_emit_purchase_result(false, 0, "offering_not_found", "", "");
             });
             return;
@@ -792,7 +798,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
 
         if (!pkg) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return;
+                if (!request.current()) return account_changed("purchase_result");
                 godotx_revenuecat_emit_purchase_result(false, 0, "package_not_found", "", "");
             });
             return;
@@ -809,7 +815,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
             bool success = purchase_error == nil && !cancelled;
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return;
+                if (!request.current()) return account_changed("purchase_result");
                 RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
                 int count = (int)info.entitlements.active.count;
                 Dictionary d;
