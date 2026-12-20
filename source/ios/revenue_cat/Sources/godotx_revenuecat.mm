@@ -440,7 +440,7 @@ void GodotxRevenueCat::fetch_offerings() {
                 }
             }
 
-            godotx_revenuecat_emit_signal("offerings", d);
+            emit_signal("offerings", d);
         });
     }];
 }
@@ -468,7 +468,7 @@ void GodotxRevenueCat::fetch_products(Array ids) {
             Dictionary result;
             result["products"] = arr;
             result["error"] = "";
-            godotx_revenuecat_emit_signal("products", result);
+            emit_signal("products", result);
         });
     }];
 }
@@ -647,14 +647,6 @@ void GodotxRevenueCat::restore_purchases() {
 }
 
 void GodotxRevenueCat::show_manage_subscriptions() {
-    if (![RCPurchases isConfigured]) {
-        Dictionary d;
-        d["success"] = false;
-        d["error"] = "not_configured";
-        godotx_revenuecat_emit_signal("manage_subscriptions_finished", d);
-        return;
-    }
-
     [[RCPurchases sharedPurchases] showManageSubscriptionsWithCompletion:^(NSError *error) {
         String err = error ? String::utf8(error.localizedDescription.UTF8String) : "";
         bool success = error == nil;
@@ -663,16 +655,12 @@ void GodotxRevenueCat::show_manage_subscriptions() {
             Dictionary d;
             d["success"] = success;
             if (error) d["error"] = err;
-            godotx_revenuecat_emit_signal("manage_subscriptions_finished", d);
+            emit_signal("manage_subscriptions_finished", d);
         });
     }];
 }
 
 void GodotxRevenueCat::set_attributes(Dictionary attributes) {
-    if (![RCPurchases isConfigured]) {
-        return;
-    }
-
     NSMutableDictionary<NSString *, NSString *> *native = [NSMutableDictionary dictionary];
     Array keys = attributes.keys();
     for (int i = 0; i < keys.size(); i++) {
@@ -722,7 +710,7 @@ void GodotxRevenueCat::present_paywall(String offering_id) {
                 Dictionary out;
                 out["status"] = "error";
                 out["reason"] = "fetch_error";
-                godotx_revenuecat_emit_signal("paywall_result", out);
+                emit_signal("paywall_result", out);
             });
             return;
         }
@@ -734,7 +722,7 @@ void GodotxRevenueCat::present_paywall(String offering_id) {
                 Dictionary out;
                 out["status"] = "error";
                 out["reason"] = "offering_not_found";
-                godotx_revenuecat_emit_signal("paywall_result", out);
+                emit_signal("paywall_result", out);
             });
             return;
         }
@@ -746,7 +734,7 @@ void GodotxRevenueCat::present_paywall(String offering_id) {
                 Dictionary out;
                 out["status"] = "error";
                 out["reason"] = "no_root";
-                godotx_revenuecat_emit_signal("paywall_result", out);
+                emit_signal("paywall_result", out);
                 return;
             }
             

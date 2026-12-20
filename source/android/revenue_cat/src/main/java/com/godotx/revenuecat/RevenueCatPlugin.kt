@@ -245,9 +245,6 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun set_attributes(attributes: Dictionary) {
-        if (!Purchases.isConfigured) {
-            return
-        }
         val map = HashMap<String, String>()
         for ((key, value) in attributes) {
             if (value is String) {
@@ -551,7 +548,7 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             onError = { error ->
                 val result = Dictionary()
                 result["products"] = emptyArray<Any>()
-                result["error"] = error.message
+                result["error"] = error.message ?: ""
                 emitOnMain("products", result)
             },
 

@@ -111,36 +111,45 @@ setup-sdk:
 	@echo "Setting up RevenueCat SDK..."
 	@echo "====================================================================="
 	@echo ""
-	@set -eu; \
-	install_sdk() { \
-		name="$$1"; dest="$$2"; \
-		if [ -f "$$dest/$$name.xcframework/Info.plist" ] && [ "$$(cat "$$dest/.version" 2>/dev/null)" = "$(REVENUECAT_VERSION)" ]; then \
-			echo "  ✓ $$name $(REVENUECAT_VERSION) already present"; \
-			return; \
-		fi; \
-		echo "→ Downloading $$name $(REVENUECAT_VERSION)..."; \
-		tmp=$$(mktemp -d "$(TMP_DIR)/$$name.XXXXXX"); \
-		trap 'rm -rf "$$tmp"' EXIT; \
-		curl -fsSL -o "$$tmp/sdk.zip" "https://github.com/RevenueCat/purchases-ios/releases/download/$(REVENUECAT_VERSION)/$$name.xcframework.zip"; \
-		unzip -q "$$tmp/sdk.zip" -d "$$tmp/sdk"; \
-		test -f "$$tmp/sdk/$$name.xcframework/Info.plist"; \
-		touch "$$tmp/sdk/.gdignore"; \
-		echo "$(REVENUECAT_VERSION)" > "$$tmp/sdk/.version"; \
-		rm -rf "$$dest"; \
-		mv "$$tmp/sdk" "$$dest"; \
-		rm -rf "$$tmp"; \
-		trap - EXIT; \
-		echo "  ✓ $$name installed"; \
-	}; \
-	install_sdk RevenueCat "$(REVENUECAT_SDK_DIR)"; \
-	install_sdk RevenueCatUI "$(REVENUECAT_UI_SDK_DIR)"
+	@if [ ! -d "$(REVENUECAT_SDK_DIR)" ]; then \
+		echo "→ Downloading RevenueCat SDK..."; \
+		rm -rf $(TMP_DIR)/RevenueCat.zip $(TMP_DIR)/revenuecat_temp; \
+		curl -L -o $(TMP_DIR)/RevenueCat.zip https://github.com/RevenueCat/purchases-ios/releases/download/$(REVENUECAT_VERSION)/RevenueCat.xcframework.zip; \
+		echo "→ Extracting RevenueCat SDK..."; \
+		unzip -q $(TMP_DIR)/RevenueCat.zip -d $(TMP_DIR)/revenuecat_temp; \
+		echo "→ Moving to ios/revenue_cat..."; \
+		mkdir -p $(REVENUECAT_SDK_DIR); \
+		mv $(TMP_DIR)/revenuecat_temp/* $(REVENUECAT_SDK_DIR)/; \
+		touch $(REVENUECAT_SDK_DIR)/.gdignore; \
+		rm -rf $(TMP_DIR)/RevenueCat.zip $(TMP_DIR)/revenuecat_temp; \
+		echo "  ✓ RevenueCat SDK installed"; \
+	else \
+		echo "  ✓ RevenueCat SDK already present"; \
+	fi
+
+	@if [ ! -d "$(REVENUECAT_UI_SDK_DIR)" ]; then \
+		echo ""; \
+		echo "→ Downloading RevenueCatUI..."; \
+		rm -rf $(TMP_DIR)/RevenueCatUI.zip $(TMP_DIR)/revenuecatui_temp; \
+		curl -L -o $(TMP_DIR)/RevenueCatUI.zip https://github.com/RevenueCat/purchases-ios/releases/download/$(REVENUECAT_VERSION)/RevenueCatUI.xcframework.zip; \
+		echo "→ Extracting RevenueCatUI..."; \
+		unzip -q $(TMP_DIR)/RevenueCatUI.zip -d $(TMP_DIR)/revenuecatui_temp; \
+		echo "→ Moving to ios/revenue_cat_ui..."; \
+		mkdir -p $(REVENUECAT_UI_SDK_DIR); \
+		mv $(TMP_DIR)/revenuecatui_temp/* $(REVENUECAT_UI_SDK_DIR)/; \
+		touch $(REVENUECAT_UI_SDK_DIR)/.gdignore; \
+		rm -rf $(TMP_DIR)/RevenueCatUI.zip $(TMP_DIR)/revenuecatui_temp; \
+		echo "  ✓ RevenueCatUI installed"; \
+	else \
+		echo "  ✓ RevenueCatUI already present"; \
+	fi
 
 	@echo ""
 	@echo "====================================================================="
 	@echo "✓ RevenueCat SDK + UI ready!"
 	@echo "====================================================================="
 
-unsign-sdk: setup-sdk
+unsign-sdk:
 	@echo "====================================================================="
 	@echo "Removing signatures from RevenueCat SDK frameworks..."
 	@echo "====================================================================="
@@ -178,7 +187,7 @@ setup-apple: setup-godot
 	@echo "✓ Apple RevenueCat module setup complete!"
 	@echo "====================================================================="
 
-build-apple: setup-apple setup-sdk unsign-sdk
+build-apple: setup-apple
 	@echo "====================================================================="
 	@echo "Building Apple (iOS) RevenueCat module..."
 	@echo "====================================================================="
