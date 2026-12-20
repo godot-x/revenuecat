@@ -2,8 +2,8 @@ platform :ios, '15.0'
 use_frameworks!
 
 target 'GodotxRevenueCat' do
- pod 'RevenueCat', '5.81.1'
- pod 'RevenueCatUI', '5.81.1'
+ pod 'RevenueCat', :git => 'https://github.com/RevenueCat/purchases-ios.git', :tag => '5.109.0'
+ pod 'RevenueCatUI', :git => 'https://github.com/RevenueCat/purchases-ios.git', :tag => '5.109.0'
 end
 
 post_install do |installer|

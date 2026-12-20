@@ -5,6 +5,9 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.revenuecat.purchases.CacheFetchPolicy
 import com.revenuecat.purchases.CustomerInfo
+import com.revenuecat.purchases.DeviceIdentifierCollectionMode
+import com.revenuecat.purchases.EntitlementInfo
+import com.revenuecat.purchases.EntitlementVerificationMode
 import com.revenuecat.purchases.LogLevel
 import com.revenuecat.purchases.Offering
 import com.revenuecat.purchases.Offerings
@@ -13,6 +16,8 @@ import com.revenuecat.purchases.PurchaseParams
 import com.revenuecat.purchases.Purchases
 import com.revenuecat.purchases.PurchasesConfiguration
 import com.revenuecat.purchases.PurchasesError
+import com.revenuecat.purchases.PurchasesErrorCode
+import com.revenuecat.purchases.VerificationResult
 import com.revenuecat.purchases.getProductsWith
 import com.revenuecat.purchases.interfaces.GetStoreProductsCallback
 import com.revenuecat.purchases.interfaces.LogInCallback
@@ -36,7 +41,32 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
     }
 
     private var paywallReceiver: android.content.BroadcastReceiver? = null
-    private var currentCustomerInfo: CustomerInfo? = null
+
+    private val snapshots = SnapshotStore<CustomerInfo>(
+        { a, b -> a.requestDate.compareTo(b.requestDate) },
+        { it.entitlements.verification == VerificationResult.VERIFIED_ON_DEVICE }
+    )
+
+    private inner class CustomerRequest {
+        val purchases = Purchases.sharedInstance
+        val userId = purchases.appUserID
+        val refresh = snapshots.Refresh(userId)
+
+        fun current() = Purchases.isConfigured && refresh.current(
+            purchases === Purchases.sharedInstance, userId == purchases.appUserID
+        )
+    }
+
+    private val currentCustomerInfo: CustomerInfo?
+        get() = if (Purchases.isConfigured) snapshots.read(Purchases.sharedInstance.appUserID) else null
+
+    private fun activeForVerification(entitlement: EntitlementInfo?): Boolean {
+        if (entitlement == null) return false
+        val expiry = entitlement.expirationDate
+        return CustomerInfoPolicy.active(entitlement.isActive,
+            entitlement.verification == VerificationResult.VERIFIED_ON_DEVICE,
+            expiry != null && expiry.time <= System.currentTimeMillis())
+    }
 
     override fun getPluginName(): String {
         return "GodotxRevenueCat"
@@ -51,10 +81,14 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             SignalInfo("products", Dictionary::class.java),
             SignalInfo("login_finished", Dictionary::class.java),
             SignalInfo("logout_finished", Dictionary::class.java),
+            SignalInfo("initialization_warning", String::class.java),
+            SignalInfo("customer_request_cancelled", String::class.java, String::class.java, String::class.java),
             SignalInfo("subscriber", Boolean::class.javaObjectType),
             SignalInfo("entitlement", String::class.java, Boolean::class.javaObjectType),
+            SignalInfo("verified_entitlement", String::class.java, Boolean::class.javaObjectType, String::class.java),
             SignalInfo("paywall_result", Dictionary::class.java),
-            SignalInfo("restore_finished", Dictionary::class.java)
+            SignalInfo("restore_finished", Dictionary::class.java),
+            SignalInfo("ad_tracking_error", Dictionary::class.java)
         )
     }
 
@@ -79,12 +113,56 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         d["active_entitlements"] = info.entitlements.active.size
         // Must stay String[]: Godot's JNI bridge converts it to PackedStringArray, a List would reach GDScript as an opaque JavaObject.
         d["active_ids"] = info.entitlements.active.keys.toTypedArray()
+        addEntitlements(d, info)
         return d
+    }
+
+    private fun verificationString(verification: VerificationResult): String {
+        return when (verification) {
+            VerificationResult.VERIFIED -> "verified"
+            VerificationResult.VERIFIED_ON_DEVICE -> "verified_on_device"
+            VerificationResult.FAILED -> "failed"
+            VerificationResult.NOT_REQUESTED -> "not_requested"
+        }
+    }
+
+    private fun isVerified(verification: VerificationResult): Boolean {
+        return verification == VerificationResult.VERIFIED || verification == VerificationResult.VERIFIED_ON_DEVICE
+    }
+
+    private fun addEntitlements(result: Dictionary, info: CustomerInfo, productId: String? = null) {
+        val all = Dictionary()
+        val entries = info.entitlements.all
+        for ((id, entitlement) in entries) {
+            all[id] = dictOf(
+                "active" to activeForVerification(entitlement),
+                "verification" to verificationString(entitlement.verification)
+            )
+        }
+        result["entitlements"] = all
+        val id = CustomerInfoPolicy.uniqueEntitlementId(entries, productId, { it.productPlanIdentifier }) { it.productIdentifier } ?: return
+        val entry = all[id] as Dictionary
+        result["entitlement_id"] = id
+        result["active"] = entry["active"]
+        result["verification"] = entry["verification"]
+    }
+
+    private fun emitVerifiedEntitlements(info: CustomerInfo) {
+        val sorted = info.entitlements.all.entries.sortedBy { it.key }
+        for ((entitlementId, entitlement) in sorted) {
+            emitOnMain(
+                "verified_entitlement",
+                entitlementId,
+                activeForVerification(entitlement),
+                verificationString(entitlement.verification)
+            )
+        }
     }
 
     private fun emitOnMain(name: String, vararg args: Any?) {
         val a = act()
         if (a == null) {
+            emitSignal(name, *args)
             return
         }
 
@@ -95,6 +173,11 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun initialize(api_key: String, user_id: String, debug: Boolean) {
+        initialize_with_options(api_key, user_id, debug, Dictionary())
+    }
+
+    @UsedByGodot
+    fun initialize_with_options(api_key: String, user_id: String, debug: Boolean, options: Dictionary) {
         val a = act() ?: return
 
         if (paywallReceiver == null) {
@@ -134,16 +217,30 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         if (user_id.isNotEmpty()) {
             builder.appUserID(user_id)
         }
+        builder.entitlementVerificationMode(EntitlementVerificationMode.INFORMATIONAL)
 
-        Purchases.configure(builder.build())
+        val manual = CustomerInfoPolicy.manualCollection(options)
+        if (manual != false) {
+            builder.deviceIdentifierCollectionMode(DeviceIdentifierCollectionMode.MANUAL_ONLY)
+        }
+        snapshots.invalidate()
+        snapshots.clear()
+        val purchases = Purchases.configure(builder.build())
 
-        Purchases.sharedInstance.updatedCustomerInfoListener =
+        purchases.updatedCustomerInfoListener =
             UpdatedCustomerInfoListener { customerInfo ->
-                currentCustomerInfo = customerInfo
+                if (purchases !== Purchases.sharedInstance ||
+                    CustomerRequest().refresh.receive(customerInfo) !== customerInfo) return@UpdatedCustomerInfoListener
                 emitOnMain("customer_info_changed", customerInfoDict(customerInfo))
+                emitVerifiedEntitlements(customerInfo)
             }
 
         get_customer_info()
+        if (manual == null) {
+            val message = "RevenueCat expects manual_device_identifier_collection as a bool. Using manual collection."
+            Log.e(TAG, message)
+            emitOnMain("initialization_warning", message)
+        }
     }
 
     @UsedByGodot
@@ -157,95 +254,102 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         Purchases.sharedInstance.setAttributes(map)
     }
 
-    @UsedByGodot
-    fun get_customer_info() {
-        Purchases.sharedInstance.getCustomerInfo(
-            CacheFetchPolicy.CACHED_OR_FETCHED,
-            object : ReceiveCustomerInfoCallback {
+    private fun fetchCustomerInfo(
+        policy: CacheFetchPolicy,
+        onCancelled: () -> Unit,
+        onFailure: (PurchasesError) -> Unit,
+        onSuccess: (CustomerInfo) -> Unit
+    ) {
+        val request = CustomerRequest()
+        fun fetch(fetchPolicy: CacheFetchPolicy) {
+            request.purchases.getCustomerInfo(fetchPolicy, object : ReceiveCustomerInfoCallback {
                 override fun onError(error: PurchasesError) {
-                    emitOnMain("customer_info", dictOf("error" to error.message))
+                    if (!request.current()) return onCancelled()
+                    when (val fallback = request.refresh.failure(
+                        fetchPolicy == CacheFetchPolicy.FETCH_CURRENT && error.code == PurchasesErrorCode.NetworkError
+                    )) {
+                        is Fallback.Memory -> onSuccess(fallback.info)
+                        Fallback.Cache -> fetch(CacheFetchPolicy.CACHE_ONLY)
+                        Fallback.None -> onFailure(error)
+                    }
                 }
 
                 override fun onReceived(customerInfo: CustomerInfo) {
-                    currentCustomerInfo = customerInfo
-                    emitOnMain("customer_info", customerInfoDict(customerInfo))
+                    if (!request.current()) return onCancelled()
+                    onSuccess(request.refresh.receive(customerInfo))
                 }
-            }
-        )
+            })
+        }
+
+        fetch(policy)
+    }
+
+    @UsedByGodot
+    fun get_customer_info() {
+        fetchCustomerInfo(
+            CacheFetchPolicy.CACHED_OR_FETCHED,
+            onCancelled = { emitOnMain("customer_info", dictOf("error" to "account_changed")) },
+            onFailure = { emitOnMain("customer_info", dictOf("error" to it.message)) }
+        ) { info ->
+            emitOnMain("customer_info", customerInfoDict(info))
+            emitVerifiedEntitlements(info)
+        }
     }
 
     @UsedByGodot
     fun purchase(pid: String) {
         val a = act()
         if (a == null) {
-            val d = Dictionary()
-            d["cancelled"] = false
-            d["active_entitlements"] = 0
-            d["error"] = "activity_null"
-            d["product_id"] = pid
-            d["transaction_id"] = ""
-            emitOnMain("purchase_result", d)
+            emitPurchaseResult(false, 0, "activity_null", pid, "")
             return
         }
 
-        Purchases.sharedInstance.getProducts(listOf(pid), object : GetStoreProductsCallback {
+        val request = CustomerRequest()
+        request.purchases.getProducts(listOf(pid), object : GetStoreProductsCallback {
             override fun onError(error: PurchasesError) {
-                val d = Dictionary()
-                d["cancelled"] = false
-                d["active_entitlements"] = 0
-                d["error"] = error.message
-                d["product_id"] = pid
-                d["transaction_id"] = ""
-                emitOnMain("purchase_result", d)
+                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", pid, "")
+                emitPurchaseResult(false, 0, error.message, pid, "")
             }
 
             override fun onReceived(storeProducts: List<StoreProduct>) {
+                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", pid, "")
                 if (storeProducts.isEmpty()) {
-                    val d = Dictionary()
-                    d["cancelled"] = false
-                    d["active_entitlements"] = 0
-                    d["error"] = "not_found"
-                    d["product_id"] = pid
-                    d["transaction_id"] = ""
-                    emitOnMain("purchase_result", d)
+                    emitPurchaseResult(false, 0, "not_found", pid, "")
                     return
                 }
 
                 val product = storeProducts.first()
                 val params = PurchaseParams.Builder(a, product).build()
-
-                Purchases.sharedInstance.purchase(params, object : PurchaseCallback {
-                    override fun onError(error: PurchasesError, userCancelled: Boolean) {
-                        val d = Dictionary()
-                        d["cancelled"] = userCancelled
-                        d["active_entitlements"] = 0
-                        d["error"] = error.message
-                        d["product_id"] = pid
-                        d["transaction_id"] = ""
-                        emitOnMain("purchase_result", d)
-                    }
-
-                    override fun onCompleted(
-                        storeTransaction: StoreTransaction,
-                        customerInfo: CustomerInfo
-                    ) {
-                        currentCustomerInfo = customerInfo
-                        val d = Dictionary()
-
-                        val transactionId = storeTransaction.orderId ?: ""
-                        val entitlementsCount = customerInfo.entitlements.active.size
-
-                        d["cancelled"] = false
-                        d["active_entitlements"] = entitlementsCount
-                        d["error"] = ""
-                        d["product_id"] = pid
-                        d["transaction_id"] = transactionId
-
-                        emitOnMain("purchase_result", d)
-                    }
-                })
+                // Keep the caller's ID in the result but match the actual Play base plan.
+                request.purchases.purchase(params, purchaseCallback(request, pid, product.id))
             }
         })
+    }
+
+    private fun purchaseCallback(
+        request: CustomerRequest,
+        productId: String,
+        storeProductId: String = productId
+    ) = object : PurchaseCallback {
+        override fun onError(error: PurchasesError, userCancelled: Boolean) {
+            if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", productId, "")
+            emitPurchaseResult(userCancelled, 0, error.message, productId, "")
+        }
+
+        override fun onCompleted(storeTransaction: StoreTransaction, customerInfo: CustomerInfo) {
+            val transactionId = storeTransaction.orderId ?: ""
+            if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", productId, transactionId)
+            val info = request.refresh.receive(customerInfo)
+            emitPurchaseResult(
+                false,
+                info.entitlements.active.size,
+                "",
+                productId,
+                transactionId,
+                info,
+                storeProductId
+            )
+        }
     }
 
     private fun emitPurchaseResult(
@@ -253,7 +357,9 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         entitlements: Int,
         error: String,
         productId: String,
-        transactionId: String
+        transactionId: String,
+        customerInfo: CustomerInfo? = null,
+        storeProductId: String = productId
     ) {
         val d = Dictionary()
         d["cancelled"] = cancelled
@@ -261,7 +367,14 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         d["error"] = error
         d["product_id"] = productId
         d["transaction_id"] = transactionId
+        val appliedInfo = if (!cancelled && error.isEmpty()) customerInfo else null
+        if (appliedInfo != null) {
+            addEntitlements(d, appliedInfo, storeProductId)
+        }
         emitOnMain("purchase_result", d)
+        if (appliedInfo != null) {
+            emitVerifiedEntitlements(appliedInfo)
+        }
     }
 
     @UsedByGodot
@@ -272,12 +385,15 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             return
         }
 
-        Purchases.sharedInstance.getOfferings(object : ReceiveOfferingsCallback {
+        val request = CustomerRequest()
+        request.purchases.getOfferings(object : ReceiveOfferingsCallback {
             override fun onError(error: PurchasesError) {
+                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", "", "")
                 emitPurchaseResult(false, 0, error.message, "", "")
             }
 
             override fun onReceived(offerings: Offerings) {
+                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", "", "")
                 val offering =
                     if (offering_id.isNotEmpty()) offerings.all[offering_id] else offerings.current
 
@@ -297,50 +413,66 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                 // Google Play base plan / subscriptionOption that purchase(String) cannot express.
                 val params = PurchaseParams.Builder(a, pkg).build()
 
-                Purchases.sharedInstance.purchase(params, object : PurchaseCallback {
-                    override fun onError(error: PurchasesError, userCancelled: Boolean) {
-                        emitPurchaseResult(userCancelled, 0, error.message, pkg.product.id, "")
-                    }
-
-                    override fun onCompleted(
-                        storeTransaction: StoreTransaction,
-                        customerInfo: CustomerInfo
-                    ) {
-                        currentCustomerInfo = customerInfo
-                        emitPurchaseResult(
-                            false,
-                            customerInfo.entitlements.active.size,
-                            "",
-                            pkg.product.id,
-                            storeTransaction.orderId ?: ""
-                        )
-                    }
-                })
+                request.purchases.purchase(params, purchaseCallback(request, pkg.product.id))
             }
         })
     }
 
-    private fun emitRestoreFinished(success: Boolean, entitlements: Int, error: String) {
-        emitOnMain(
-            "restore_finished",
-            dictOf(
-                "success" to success,
-                "restored" to (entitlements > 0),
-                "active_entitlements" to entitlements,
-                "error" to error
-            )
+    private val adTracking = AdTracking { method, field, error ->
+        emitOnMain("ad_tracking_error", dictOf("method" to method, "field" to field, "error" to error))
+    }
+
+    @UsedByGodot
+    fun track_ad_loaded(data: Dictionary) = adTracking.trackAdLoaded(data)
+
+    @UsedByGodot
+    fun track_ad_displayed(data: Dictionary) = adTracking.trackAdDisplayed(data)
+
+    @UsedByGodot
+    fun track_ad_opened(data: Dictionary) = adTracking.trackAdOpened(data)
+
+    @UsedByGodot
+    fun track_ad_revenue(data: Dictionary) = adTracking.trackAdRevenue(data)
+
+    @UsedByGodot
+    fun track_ad_failed_to_load(data: Dictionary) = adTracking.trackAdFailedToLoad(data)
+
+    private fun emitRestoreFinished(
+        success: Boolean,
+        entitlements: Int,
+        error: String,
+        customerInfo: CustomerInfo? = null
+    ) {
+        val d = dictOf(
+            "success" to success,
+            "restored" to (entitlements > 0),
+            "active_entitlements" to entitlements,
+            "error" to error
         )
+        val appliedInfo = if (success) customerInfo else null
+        if (appliedInfo != null) {
+            addEntitlements(d, appliedInfo)
+        }
+        emitOnMain("restore_finished", d)
+        if (appliedInfo != null) {
+            emitVerifiedEntitlements(appliedInfo)
+        }
     }
 
     @UsedByGodot
     fun restore_purchases() {
-        Purchases.sharedInstance.restorePurchasesWith(
+        val request = CustomerRequest()
+        request.purchases.restorePurchasesWith(
             onError = { error ->
-                emitRestoreFinished(false, 0, error.message)
+                emitRestoreFinished(false, 0, if (request.current()) error.message else "account_changed")
             },
             onSuccess = { customerInfo ->
-                currentCustomerInfo = customerInfo
-                emitRestoreFinished(true, customerInfo.entitlements.active.size, "")
+                if (request.current()) {
+                    val info = request.refresh.receive(customerInfo)
+                    emitRestoreFinished(true, info.entitlements.active.size, "", info)
+                } else {
+                    emitRestoreFinished(false, 0, "account_changed")
+                }
             }
         )
     }
@@ -443,11 +575,16 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun login(user_id: String) {
-        Purchases.sharedInstance.logIn(
+        val generation = snapshots.invalidate()
+        val purchases = Purchases.sharedInstance
+        purchases.logIn(
             user_id,
             object : LogInCallback {
 
                 override fun onError(error: PurchasesError) {
+                    if (generation != snapshots.begin() || purchases !== Purchases.sharedInstance) {
+                        return emitOnMain("login_finished", dictOf("success" to false, "error" to "account_changed"))
+                    }
                     emitOnMain(
                         "login_finished",
                         dictOf("success" to false, "error" to error.message)
@@ -455,7 +592,10 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                 }
 
                 override fun onReceived(customerInfo: CustomerInfo, created: Boolean) {
-                    currentCustomerInfo = customerInfo
+                    if (generation != snapshots.begin() || purchases !== Purchases.sharedInstance) {
+                        return emitOnMain("login_finished", dictOf("success" to false, "error" to "account_changed"))
+                    }
+                    snapshots.set(customerInfo, purchases.appUserID)
                     emitOnMain(
                         "login_finished",
                         dictOf(
@@ -464,6 +604,7 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                             "active_entitlements" to customerInfo.entitlements.active.size
                         )
                     )
+                    emitVerifiedEntitlements(customerInfo)
                 }
             }
         )
@@ -471,9 +612,14 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun logout() {
-        Purchases.sharedInstance.logOut(
+        val generation = snapshots.invalidate()
+        val purchases = Purchases.sharedInstance
+        purchases.logOut(
             object : ReceiveCustomerInfoCallback {
                 override fun onError(error: PurchasesError) {
+                    if (generation != snapshots.begin() || purchases !== Purchases.sharedInstance) {
+                        return emitOnMain("logout_finished", dictOf("success" to false, "error" to "account_changed"))
+                    }
                     emitOnMain(
                         "logout_finished",
                         dictOf("success" to false, "error" to error.message)
@@ -481,7 +627,10 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                 }
 
                 override fun onReceived(customerInfo: CustomerInfo) {
-                    currentCustomerInfo = customerInfo
+                    if (generation != snapshots.begin() || purchases !== Purchases.sharedInstance) {
+                        return emitOnMain("logout_finished", dictOf("success" to false, "error" to "account_changed"))
+                    }
+                    snapshots.set(customerInfo, purchases.appUserID)
                     emitOnMain(
                         "logout_finished",
                         dictOf(
@@ -489,6 +638,7 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
                             "active_entitlements" to customerInfo.entitlements.active.size
                         )
                     )
+                    emitVerifiedEntitlements(customerInfo)
                 }
             }
         )
@@ -496,44 +646,20 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     @UsedByGodot
     fun is_subscriber() {
-        Purchases.sharedInstance.getCustomerInfo(
+        fetchCustomerInfo(
             CacheFetchPolicy.CACHED_OR_FETCHED,
-            object : ReceiveCustomerInfoCallback {
-                override fun onError(error: PurchasesError) {
-                    emitOnMain("subscriber", false)
-                }
-
-                override fun onReceived(customerInfo: CustomerInfo) {
-                    currentCustomerInfo = customerInfo
-                    val isSubscriber: Boolean = customerInfo.entitlements.active.isNotEmpty()
-                    emitOnMain("subscriber", isSubscriber)
-                }
-            }
-        )
+            onCancelled = { emitOnMain("customer_request_cancelled", "is_subscriber", "", "account_changed") },
+            onFailure = { emitOnMain("subscriber", false) }
+        ) { info -> emitOnMain("subscriber", info.entitlements.active.isNotEmpty()) }
     }
 
     @UsedByGodot
     fun check_entitlement(entitlement_id: String) {
-        Purchases.sharedInstance.getCustomerInfo(
+        fetchCustomerInfo(
             CacheFetchPolicy.CACHED_OR_FETCHED,
-            object : ReceiveCustomerInfoCallback {
-                override fun onError(error: PurchasesError) {
-                    emitOnMain("entitlement", entitlement_id, false)
-                }
-
-                override fun onReceived(customerInfo: CustomerInfo) {
-                    currentCustomerInfo = customerInfo
-
-                    val ent = try {
-                        customerInfo.entitlements[entitlement_id]
-                    } catch (e: Throwable) {
-                        null
-                    }
-
-                    emitOnMain("entitlement", entitlement_id, ent?.isActive == true)
-                }
-            }
-        )
+            onCancelled = { emitOnMain("customer_request_cancelled", "check_entitlement", entitlement_id, "account_changed") },
+            onFailure = { emitOnMain("entitlement", entitlement_id, false) }
+        ) { info -> emitOnMain("entitlement", entitlement_id, info.entitlements[entitlement_id]?.isActive == true) }
     }
 
     @UsedByGodot
@@ -541,6 +667,31 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         val info = currentCustomerInfo ?: return false
         val ent = info.entitlements[entitlement_id]
         return ent?.isActive == true
+    }
+
+    @UsedByGodot
+    fun check_verified_entitlement(entitlement_id: String) {
+        if (!Purchases.isConfigured) {
+            emitOnMain("verified_entitlement", entitlement_id, false, "not_requested")
+            return
+        }
+
+        fetchCustomerInfo(
+            CacheFetchPolicy.FETCH_CURRENT,
+            onCancelled = { emitOnMain("customer_request_cancelled", "check_verified_entitlement", entitlement_id, "account_changed") },
+            onFailure = { emitOnMain("verified_entitlement", entitlement_id, false, "not_requested") }
+        ) { info ->
+            val entitlement = info.entitlements[entitlement_id]
+            val verification = entitlement?.let { verificationString(it.verification) } ?: "not_requested"
+            emitOnMain("verified_entitlement", entitlement_id, activeForVerification(entitlement), verification)
+        }
+    }
+
+    @UsedByGodot
+    fun has_verified_entitlement(entitlement_id: String): Boolean {
+        val info = currentCustomerInfo ?: return false
+        val entitlement = info.entitlements[entitlement_id] ?: return false
+        return activeForVerification(entitlement) && isVerified(entitlement.verification)
     }
 
     @UsedByGodot
