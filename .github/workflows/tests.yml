@@ -24,9 +24,10 @@ jobs:
           c++ -std=c++17 tests/customer_info_policy_test.cpp -o "$RUNNER_TEMP/customer_info_policy_test"
           "$RUNNER_TEMP/customer_info_policy_test"
 
-      - name: Godot export version warnings
+      - name: Godot export warnings and sample signals
         run: |
           binary=Godot_v4.8-stable_linux.x86_64
           curl -fLsS --retry 3 "https://github.com/godotengine/godot/releases/download/4.8-stable/$binary.zip" -o "$RUNNER_TEMP/godot.zip"
           unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP"
           "$RUNNER_TEMP/$binary" --headless --path . --script tests/export_version_test.gd
+          "$RUNNER_TEMP/$binary" --headless --path . --script tests/sample_signals_test.gd

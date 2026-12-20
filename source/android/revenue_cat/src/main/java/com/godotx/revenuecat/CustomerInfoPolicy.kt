@@ -25,11 +25,13 @@ internal class SnapshotStore<T : Any>(
 
         fun current(sameSdk: Boolean, sameUser: Boolean) = accepts(token, sameSdk, sameUser)
         fun receive(info: T) = apply(info, user, started, cacheOnly)
-        fun failure(networkError: Boolean): Fallback {
+        fun failure(networkError: Boolean): Fallback<T> {
             val latest = read(user)
-            val result = CustomerInfoPolicy.fallback(latest != null && latest !== started, networkError && !cacheOnly)
-            if (result == Fallback.CACHE) cacheOnly = true
-            return result
+            if (latest != null && latest !== started) return Fallback.Memory(latest)
+            if (!networkError || cacheOnly) return Fallback.None
+            // CACHE_ONLY also includes RevenueCat's in-memory on-device result.
+            cacheOnly = true
+            return Fallback.Cache
         }
     }
 
@@ -43,7 +45,11 @@ internal class SnapshotStore<T : Any>(
     }
 }
 
-internal enum class Fallback { NONE, MEMORY, CACHE }
+internal sealed interface Fallback<out T> {
+    data class Memory<T>(val info: T) : Fallback<T>
+    object Cache : Fallback<Nothing>
+    object None : Fallback<Nothing>
+}
 
 internal object CustomerInfoPolicy {
     fun current(started: Long, generation: Long, sameSdk: Boolean, sameUser: Boolean) =
@@ -76,12 +82,5 @@ internal object CustomerInfoPolicy {
             product(it.value) == id &&
                 (basePlan.isEmpty() || entitlementPlan == null || entitlementPlan == basePlan)
         }?.key
-    }
-
-    fun fallback(interveningUpdate: Boolean, networkError: Boolean) = when {
-        interveningUpdate -> Fallback.MEMORY
-        // Android CACHE_ONLY includes RevenueCat's in-memory on-device result.
-        networkError -> Fallback.CACHE
-        else -> Fallback.NONE
     }
 }

@@ -158,18 +158,28 @@ static void cancel_check(const char *method, String id) {
     godotx_revenuecat_emit_signal("customer_request_cancelled", String(method), id, String("account_changed"));
 }
 
+static void godotx_revenuecat_emit_purchase_result(bool cancelled, int entitlements, const String &error, const String &product_id, const String &transaction_id) {
+    Dictionary d;
+    d["cancelled"] = cancelled;
+    d["active_entitlements"] = entitlements;
+    d["error"] = error;
+    d["product_id"] = product_id;
+    d["transaction_id"] = transaction_id;
+    godotx_revenuecat_emit_signal("purchase_result", d);
+}
+
+static void purchase_account_changed(const String &product_id = "", const String &transaction_id = "") {
+    godotx_revenuecat_emit_purchase_result(false, 0, "account_changed", product_id, transaction_id);
+}
+
 static void account_changed(const char *signal) {
     Dictionary result;
     result["error"] = "account_changed";
-    if (String(signal) == "purchase_result") {
-        result["cancelled"] = false;
-        result["product_id"] = "";
-        result["transaction_id"] = "";
-    } else {
-        result["success"] = false;
-        if (String(signal) == "restore_finished") result["restored"] = false;
+    if (String(signal) != "customer_info") result["success"] = false;
+    if (String(signal) == "restore_finished") {
+        result["restored"] = false;
+        result["active_entitlements"] = 0;
     }
-    if (String(signal) == "purchase_result" || String(signal) == "restore_finished") result["active_entitlements"] = 0;
     godotx_revenuecat_emit_signal(signal, result);
 }
 
@@ -217,6 +227,7 @@ void GodotxRevenueCat::_bind_methods() {
     ADD_SIGNAL(MethodInfo("products", PropertyInfo(Variant::DICTIONARY, "data")));
     ADD_SIGNAL(MethodInfo("login_finished", PropertyInfo(Variant::DICTIONARY, "data")));
     ADD_SIGNAL(MethodInfo("logout_finished", PropertyInfo(Variant::DICTIONARY, "data")));
+    ADD_SIGNAL(MethodInfo("initialization_warning", PropertyInfo(Variant::STRING, "message")));
     ADD_SIGNAL(MethodInfo("customer_request_cancelled", PropertyInfo(Variant::STRING, "method"), PropertyInfo(Variant::STRING, "entitlement_id"), PropertyInfo(Variant::STRING, "reason")));
     ADD_SIGNAL(MethodInfo("subscriber", PropertyInfo(Variant::BOOL, "value")));
     ADD_SIGNAL(MethodInfo("entitlement", PropertyInfo(Variant::STRING, "id"), PropertyInfo(Variant::BOOL, "active")));
@@ -274,9 +285,6 @@ void GodotxRevenueCat::initialize_with_options(String api_key, String user_id, b
     builder = [builder withEntitlementVerificationMode:RCEntitlementVerificationModeInformational];
     Variant manual = options.get("manual_device_identifier_collection", Variant());
     bool invalid = !options.is_empty() && (options.size() != 1 || manual.get_type() != Variant::BOOL);
-    if (invalid) {
-        ERR_PRINT("RevenueCat expects manual_device_identifier_collection as a bool. Using manual collection.");
-    }
     if (invalid || (manual.get_type() == Variant::BOOL && (bool)manual)) {
         builder = [builder withDeviceIdentifierCollectionMode:RCDeviceIdentifierCollectionMode.manualOnly];
     }
@@ -287,6 +295,11 @@ void GodotxRevenueCat::initialize_with_options(String api_key, String user_id, b
     }
     
     [RCPurchases sharedPurchases].delegate = s_delegate;
+    if (invalid) {
+        String message = "RevenueCat expects manual_device_identifier_collection as a bool. Using manual collection.";
+        ERR_PRINT(message);
+        godotx_revenuecat_emit_signal("initialization_warning", message);
+    }
 }
 
 void GodotxRevenueCat::get_customer_info() {
@@ -318,10 +331,10 @@ void GodotxRevenueCat::purchase(String pid) {
     NSString *productId = @(pid.utf8().get_data());
     
     [request.purchases getProductsWithIdentifiers:@[productId] completion:^(NSArray<RCStoreProduct *> *products) {
-        if (!request.current()) return account_changed("purchase_result");
+        if (!request.current()) return purchase_account_changed(pid);
         if (products.count == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return account_changed("purchase_result");
+                if (!request.current()) return purchase_account_changed(pid);
                 Dictionary d;
                 d["cancelled"] = false;
                 d["active_entitlements"] = 0;
@@ -341,7 +354,7 @@ void GodotxRevenueCat::purchase(String pid) {
             bool success = error == nil && !cancelled;
             
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return account_changed("purchase_result");
+                if (!request.current()) return purchase_account_changed(pid, tid);
                 RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
                 int count = (int)info.entitlements.active.count;
                 Dictionary d;
@@ -750,16 +763,6 @@ void GodotxRevenueCat::present_paywall(String offering_id) {
     }];
 }
 
-static void godotx_revenuecat_emit_purchase_result(bool cancelled, int entitlements, const String &error, const String &product_id, const String &transaction_id) {
-    Dictionary d;
-    d["cancelled"] = cancelled;
-    d["active_entitlements"] = entitlements;
-    d["error"] = error;
-    d["product_id"] = product_id;
-    d["transaction_id"] = transaction_id;
-    godotx_revenuecat_emit_signal("purchase_result", d);
-}
-
 void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
     CustomerRequest request;
     RCCustomerInfo *atStart = customer_info_for_user(request.userID);
@@ -767,12 +770,12 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
     NSString *pkg_id = @(package_id.utf8().get_data());
 
     [request.purchases getOfferingsWithCompletion:^(RCOfferings *offers, NSError *error) {
-        if (!request.current()) return account_changed("purchase_result");
+        if (!request.current()) return purchase_account_changed();
         if (error || !offers) {
             String err = error ? String::utf8(error.localizedDescription.UTF8String) : "offering_not_found";
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return account_changed("purchase_result");
+                if (!request.current()) return purchase_account_changed();
                 godotx_revenuecat_emit_purchase_result(false, 0, err, "", "");
             });
             return;
@@ -782,7 +785,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
 
         if (!off) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return account_changed("purchase_result");
+                if (!request.current()) return purchase_account_changed();
                 godotx_revenuecat_emit_purchase_result(false, 0, "offering_not_found", "", "");
             });
             return;
@@ -798,7 +801,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
 
         if (!pkg) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return account_changed("purchase_result");
+                if (!request.current()) return purchase_account_changed();
                 godotx_revenuecat_emit_purchase_result(false, 0, "package_not_found", "", "");
             });
             return;
@@ -815,7 +818,7 @@ void GodotxRevenueCat::purchase_package(String offering_id, String package_id) {
             bool success = purchase_error == nil && !cancelled;
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!request.current()) return account_changed("purchase_result");
+                if (!request.current()) return purchase_account_changed(pid, tid);
                 RCCustomerInfo *info = success && response ? apply_customer_refresh(response, request.userID, atStart) : nil;
                 int count = (int)info.entitlements.active.count;
                 Dictionary d;

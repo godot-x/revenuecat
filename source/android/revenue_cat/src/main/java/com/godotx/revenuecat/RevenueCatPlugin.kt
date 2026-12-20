@@ -81,6 +81,7 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             SignalInfo("products", Dictionary::class.java),
             SignalInfo("login_finished", Dictionary::class.java),
             SignalInfo("logout_finished", Dictionary::class.java),
+            SignalInfo("initialization_warning", String::class.java),
             SignalInfo("customer_request_cancelled", String::class.java, String::class.java, String::class.java),
             SignalInfo("subscriber", Boolean::class.javaObjectType),
             SignalInfo("entitlement", String::class.java, Boolean::class.javaObjectType),
@@ -219,9 +220,6 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         builder.entitlementVerificationMode(EntitlementVerificationMode.INFORMATIONAL)
 
         val manual = CustomerInfoPolicy.manualCollection(options)
-        if (manual == null) {
-            Log.e(TAG, "RevenueCat expects manual_device_identifier_collection as a bool. Using manual collection.")
-        }
         if (manual != false) {
             builder.deviceIdentifierCollectionMode(DeviceIdentifierCollectionMode.MANUAL_ONLY)
         }
@@ -238,6 +236,11 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             }
 
         get_customer_info()
+        if (manual == null) {
+            val message = "RevenueCat expects manual_device_identifier_collection as a bool. Using manual collection."
+            Log.e(TAG, message)
+            emitOnMain("initialization_warning", message)
+        }
     }
 
     @UsedByGodot
@@ -265,13 +268,12 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             request.purchases.getCustomerInfo(fetchPolicy, object : ReceiveCustomerInfoCallback {
                 override fun onError(error: PurchasesError) {
                     if (!request.current()) return onCancelled()
-                    val latest = currentCustomerInfo
-                    when (request.refresh.failure(
+                    when (val fallback = request.refresh.failure(
                         fetchPolicy == CacheFetchPolicy.FETCH_CURRENT && error.code == PurchasesErrorCode.NetworkError
                     )) {
-                        Fallback.MEMORY -> onSuccess(requireNotNull(latest))
-                        Fallback.CACHE -> fetch(CacheFetchPolicy.CACHE_ONLY)
-                        Fallback.NONE -> onFailure(error)
+                        is Fallback.Memory -> onSuccess(fallback.info)
+                        Fallback.Cache -> fetch(CacheFetchPolicy.CACHE_ONLY)
+                        Fallback.None -> onFailure(error)
                     }
                 }
 
@@ -308,39 +310,47 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         val request = CustomerRequest()
         request.purchases.getProducts(listOf(pid), object : GetStoreProductsCallback {
             override fun onError(error: PurchasesError) {
-                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", "", "")
+                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", pid, "")
                 emitPurchaseResult(false, 0, error.message, pid, "")
             }
 
             override fun onReceived(storeProducts: List<StoreProduct>) {
-                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", "", "")
+                if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", pid, "")
                 if (storeProducts.isEmpty()) {
                     emitPurchaseResult(false, 0, "not_found", pid, "")
                     return
                 }
 
-                val params = PurchaseParams.Builder(a, storeProducts.first()).build()
-                request.purchases.purchase(params, purchaseCallback(request, pid))
+                val product = storeProducts.first()
+                val params = PurchaseParams.Builder(a, product).build()
+                // Keep the caller's ID in the result but match the actual Play base plan.
+                request.purchases.purchase(params, purchaseCallback(request, pid, product.id))
             }
         })
     }
 
-    private fun purchaseCallback(request: CustomerRequest, productId: String) = object : PurchaseCallback {
+    private fun purchaseCallback(
+        request: CustomerRequest,
+        productId: String,
+        storeProductId: String = productId
+    ) = object : PurchaseCallback {
         override fun onError(error: PurchasesError, userCancelled: Boolean) {
-            if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", "", "")
+            if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", productId, "")
             emitPurchaseResult(userCancelled, 0, error.message, productId, "")
         }
 
         override fun onCompleted(storeTransaction: StoreTransaction, customerInfo: CustomerInfo) {
-            if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", "", "")
+            val transactionId = storeTransaction.orderId ?: ""
+            if (!request.current()) return emitPurchaseResult(false, 0, "account_changed", productId, transactionId)
             val info = request.refresh.receive(customerInfo)
             emitPurchaseResult(
                 false,
                 info.entitlements.active.size,
                 "",
                 productId,
-                storeTransaction.orderId ?: "",
-                info
+                transactionId,
+                info,
+                storeProductId
             )
         }
     }
@@ -351,7 +361,8 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         error: String,
         productId: String,
         transactionId: String,
-        customerInfo: CustomerInfo? = null
+        customerInfo: CustomerInfo? = null,
+        storeProductId: String = productId
     ) {
         val d = Dictionary()
         d["cancelled"] = cancelled
@@ -361,7 +372,7 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
         d["transaction_id"] = transactionId
         val appliedInfo = if (!cancelled && error.isEmpty()) customerInfo else null
         if (appliedInfo != null) {
-            addEntitlements(d, appliedInfo, productId)
+            addEntitlements(d, appliedInfo, storeProductId)
         }
         emitOnMain("purchase_result", d)
         if (appliedInfo != null) {

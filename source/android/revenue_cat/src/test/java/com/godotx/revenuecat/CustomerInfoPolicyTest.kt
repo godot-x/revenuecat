@@ -30,18 +30,28 @@ class CustomerInfoPolicyTest {
                 val pending = store.Refresh("a")
                 val update = Info(2, active)
                 store.Refresh("a").receive(update)
-                assertEquals(Fallback.MEMORY, pending.failure(true))
+                assertSame(update, (pending.failure(true) as Fallback.Memory).info)
                 assertSame(update, pending.receive(Info(date, !active)))
                 assertSame(update, store.read("a"))
             }
         }
     }
 
+    @Test fun fallbackCarriesTheSnapshotThatWonTheRace() {
+        val pending = store.Refresh("a")
+        assertEquals(Fallback.Cache, pending.failure(true))
+        val purchase = Info(2, true)
+        store.Refresh("a").receive(purchase)
+        val result = pending.failure(false)
+        store.clear()
+        assertSame(purchase, (result as Fallback.Memory).info)
+    }
+
     @Test fun serverCanReplaceFastDeviceClockButCacheCannot() {
         val offline = Info(10, true, offline = true)
         store.Refresh("a").receive(offline)
         val pending = store.Refresh("a")
-        assertEquals(Fallback.CACHE, pending.failure(true))
+        assertEquals(Fallback.Cache, pending.failure(true))
         assertSame(offline, pending.receive(Info(5, false)))
         val live = Info(6, false)
         assertSame(live, store.Refresh("a").receive(live))
@@ -88,8 +98,8 @@ class CustomerInfoPolicyTest {
 
     @Test fun networkFailureUsesSdkCacheOnlyOnce() {
         val pending = store.Refresh("a")
-        assertEquals(Fallback.CACHE, pending.failure(true))
-        assertEquals(Fallback.NONE, pending.failure(true))
-        assertEquals(Fallback.NONE, store.Refresh("a").failure(false))
+        assertEquals(Fallback.Cache, pending.failure(true))
+        assertEquals(Fallback.None, pending.failure(true))
+        assertEquals(Fallback.None, store.Refresh("a").failure(false))
     }
 }

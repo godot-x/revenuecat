@@ -85,6 +85,8 @@ func connect_signals() -> void:
 	if revenuecat == null:
 		return
 
+	revenuecat.initialization_warning.connect(_on_initialization_warning)
+	revenuecat.customer_request_cancelled.connect(_on_customer_request_cancelled)
 	revenuecat.customer_info_changed.connect(_on_customer_info_changed)
 	revenuecat.customer_info.connect(_on_customer_info_received)
 	revenuecat.purchase_result.connect(_on_purchase_result)
@@ -347,7 +349,7 @@ func _on_customer_info_received(data):
 func _on_purchase_result(data):
 	log_message("🔔 SIGNAL: purchase_result")
 
-	if data.has("error"):
+	if data.get("error", "") != "":
 		log_message("   ❌ Error: %s" % data["error"])
 	elif data.has("cancelled") and data["cancelled"] == true:
 		log_message("   🚫 User cancelled")
@@ -413,6 +415,15 @@ func _on_entitlement_result(ent_id, active):
 func _on_verified_entitlement_result(entitlement_id: String, active: bool, verification: String) -> void:
 	log_message("🔔 SIGNAL: verified_entitlement")
 	log_message("   %s active: %s verification: %s" % [entitlement_id, active, verification])
+
+
+func _on_initialization_warning(message: String) -> void:
+	push_warning(message)
+	log_message("⚠️ " + message)
+
+
+func _on_customer_request_cancelled(method: String, entitlement_id: String, reason: String) -> void:
+	log_message("Request cancelled for %s(%s) — %s" % [method, entitlement_id, reason])
 
 
 func _on_ad_tracking_error(data: Dictionary) -> void:
