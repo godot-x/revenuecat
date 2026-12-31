@@ -110,6 +110,12 @@ theme_override_colors/font_color = Color(1, 1, 1, 1)
 theme_override_font_sizes/font_size = 20
 text = "Enable debug"
 
+[node name="ManualIdentifiersCheck" type="CheckBox" parent="VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 20
+text = "Disable automatic device identifier collection"
+
 [node name="InitializeButton" type="Button" parent="VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox"]
 custom_minimum_size = Vector2(0, 70)
 layout_mode = 2
@@ -383,6 +389,26 @@ theme_override_colors/font_color = Color(1, 1, 1, 1)
 theme_override_font_sizes/font_size = 28
 text = "Check Entitlement"
 
+[node name="VerifiedEntitlementHBox" type="HBoxContainer" parent="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox"]
+layout_mode = 2
+theme_override_constants/separation = 16
+
+[node name="HasVerifiedEntitlementButton" type="Button" parent="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox/VerifiedEntitlementHBox"]
+custom_minimum_size = Vector2(0, 70)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 28
+text = "Has Verified?"
+
+[node name="CheckVerifiedEntitlementButton" type="Button" parent="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox/VerifiedEntitlementHBox"]
+custom_minimum_size = Vector2(0, 70)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 28
+text = "Check Verified"
+
 [node name="SectionPaywall" type="PanelContainer" parent="VBoxContainer/ScrollContainer/Content"]
 layout_mode = 2
 theme_override_styles/panel = SubResource("StyleBoxFlat_1")
@@ -425,6 +451,44 @@ theme_override_colors/font_color = Color(1, 1, 1, 1)
 theme_override_font_sizes/font_size = 28
 text = "Present Paywall"
 
+[node name="SectionAdTracking" type="PanelContainer" parent="VBoxContainer/ScrollContainer/Content"]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleBoxFlat_1")
+
+[node name="SectionAdTrackingVBox" type="VBoxContainer" parent="VBoxContainer/ScrollContainer/Content/SectionAdTracking"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 14
+
+[node name="SectionAdTrackingTitle" type="Label" parent="VBoxContainer/ScrollContainer/Content/SectionAdTracking/SectionAdTrackingVBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 36
+text = "Ad Tracking"
+
+[node name="SectionAdTrackingDesc" type="Label" parent="VBoxContainer/ScrollContainer/Content/SectionAdTracking/SectionAdTrackingVBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.7, 0.7, 0.7, 1)
+theme_override_font_sizes/font_size = 22
+text = "Sends sample RevenueCat ad monetization events."
+autowrap_mode = 3
+
+[node name="TrackSampleAdEventsButton" type="Button" parent="VBoxContainer/ScrollContainer/Content/SectionAdTracking/SectionAdTrackingVBox"]
+custom_minimum_size = Vector2(0, 70)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 28
+text = "Track Sample Ad Events"
+
+[node name="TrackSampleAdFailedToLoadButton" type="Button" parent="VBoxContainer/ScrollContainer/Content/SectionAdTracking/SectionAdTrackingVBox"]
+custom_minimum_size = Vector2(0, 70)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 28
+text = "Track Failed Load"
+
 [node name="LogLabel" type="Label" parent="VBoxContainer/ScrollContainer/Content"]
 layout_mode = 2
 theme_override_colors/font_color = Color(1, 1, 1, 1)
@@ -463,5 +527,9 @@ text = "Clear Log"
 [connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox/IsSubscriberButton" to="." method="_on_is_subscriber_pressed"]
 [connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox/HasEntitlementHBox/HasEntitlementButton" to="." method="_on_has_entitlement_pressed"]
 [connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox/HasEntitlementHBox/CheckEntitlementButton" to="." method="_on_check_entitlement_pressed"]
+[connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox/VerifiedEntitlementHBox/HasVerifiedEntitlementButton" to="." method="_on_has_verified_entitlement_pressed"]
+[connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionEntitlements/SectionEntitlementsVBox/VerifiedEntitlementHBox/CheckVerifiedEntitlementButton" to="." method="_on_check_verified_entitlement_pressed"]
 [connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionPaywall/SectionPaywallVBox/PaywallHBox/PaywallButton" to="." method="_on_present_paywall_pressed"]
+[connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionAdTracking/SectionAdTrackingVBox/TrackSampleAdEventsButton" to="." method="_on_track_sample_ad_events_pressed"]
+[connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/SectionAdTracking/SectionAdTrackingVBox/TrackSampleAdFailedToLoadButton" to="." method="_on_track_sample_ad_failed_to_load_pressed"]
 [connection signal="pressed" from="VBoxContainer/ScrollContainer/Content/ClearLogButton" to="." method="_on_clear_log_pressed"]

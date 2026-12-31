@@ -42,7 +42,7 @@ APPLE_SDK_ARCHS  = iphoneos/arm64 iphonesimulator/arm64 iphonesimulator/x86_64
 # ============================================================================
 GODOT_VERSION = 4.8-stable
 GODOT_REPO    = https://github.com/godotengine/godot.git
-REVENUECAT_VERSION = 5.81.1
+REVENUECAT_VERSION = 5.109.0
 
 # ============================================================================
 # Help

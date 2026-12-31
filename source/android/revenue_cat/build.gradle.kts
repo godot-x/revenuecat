@@ -34,7 +34,7 @@ dependencies {
     compileOnly("org.godotengine:godot:4.8.0.stable")
 
     // RevenueCat
-    implementation("com.revenuecat.purchases:purchases:10.14.1")
-    implementation("com.revenuecat.purchases:purchases-ui:10.14.1")
+    implementation("com.revenuecat.purchases:purchases:11.9.0")
+    implementation("com.revenuecat.purchases:purchases-ui:11.9.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
 }
