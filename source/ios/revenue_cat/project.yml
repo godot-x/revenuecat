@@ -1,6 +1,10 @@
 name: GodotxRevenueCat
 options:
   minimumXcodeGenVersion: 2.34.0
+packages:
+  RevenueCat:
+    url: https://github.com/RevenueCat/purchases-ios-spm.git
+    exactVersion: 5.116.0
 targets:
   GodotxRevenueCat:
     type: library.static
@@ -9,11 +13,19 @@ targets:
     sources:
       - path: Sources
         headerVisibility: public
+    dependencies:
+      - package: RevenueCat
+        product: RevenueCat
+        link: true
+      - package: RevenueCat
+        product: RevenueCatUI
+        link: true
     settings:
       base:
         PRODUCT_NAME: GodotxRevenueCat
         PRODUCT_MODULE_NAME: GodotxRevenueCat
         CLANG_ENABLE_MODULES: YES
+        SWIFT_INCLUDE_PATHS: "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)"
         CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
         CLANG_CXX_LIBRARY: "libc++"
         GCC_SYMBOLS_PRIVATE_EXTERN: NO
@@ -31,7 +43,6 @@ targets:
           - "$(inherited)"
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
-          - "$(PODS_ROOT)/**"
           - "$(SRCROOT)/../../../../godot"
           - "$(SRCROOT)/../../../../godot/platform/ios"
         LIBRARY_SEARCH_PATHS:

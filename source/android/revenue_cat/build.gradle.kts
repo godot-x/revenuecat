@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.godotx.revenuecat"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 24
@@ -34,7 +34,7 @@ dependencies {
     compileOnly("org.godotengine:godot:4.8.0.stable")
 
     // RevenueCat
-    implementation("com.revenuecat.purchases:purchases:11.9.0")
-    implementation("com.revenuecat.purchases:purchases-ui:11.9.0")
-    implementation("androidx.appcompat:appcompat:1.7.1")
+    implementation("com.revenuecat.purchases:purchases:11.12.0")
+    implementation("com.revenuecat.purchases:purchases-ui:11.12.0")
+    implementation("androidx.appcompat:appcompat:1.8.0")
 }

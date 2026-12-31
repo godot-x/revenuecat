@@ -41,8 +41,8 @@ This project provides a native RevenueCat plugin for Godot, built as a fully int
 | Component | Version |
 |-----------|---------|
 | Godot | 4.8‑stable |
-| RevenueCat iOS SDK | 5.109.0 |
-| RevenueCat Android SDK | 11.9.0 |
+| RevenueCat iOS SDK | 5.116.0 |
+| RevenueCat Android SDK | 11.12.0 |
 | Kotlin | 2.4.10 |
 | Min iOS | 15.0 |
 | Min Android SDK | 24 (Android 7.0) |
@@ -64,7 +64,7 @@ This project provides a native RevenueCat plugin for Godot, built as a fully int
 
 2. **Extract the ZIP** - it contains 3 folders:
    ```
-   godotx_revenuecat/
+   godotx_revenue_cat/
    ├── addons/
    ├── ios/
    └── android/
@@ -77,9 +77,9 @@ This project provides a native RevenueCat plugin for Godot, built as a fully int
    │   └── godotx_revenue_cat/
    ├── ios/
    │   └── plugins/
-   │       └── revenuecat/
+   │       └── revenue_cat/
    └── android/
-       └── revenuecat/
+       └── revenue_cat/
    ```
 
 4. **Enable the plugin** in Godot:
@@ -96,10 +96,11 @@ This project provides a native RevenueCat plugin for Godot, built as a fully int
 2. In the export menu, set:
    - ✔ **Use Gradle Build**
    - ✔ **Enable GodotxRevenueCat** in plugins list
+   - Set both RevenueCat and RevenueCat UI to `11.12.0` in existing presets.
 
 #### iOS
 
-Enable plugin under export → iOS plugins list.
+Replace the old `ios/plugins/revenue_cat/` folder when upgrading. Enable the plugin in the iOS export preset. Xcode resolves RevenueCat and RevenueCatUI through Swift Package Manager.
 
 ## Usage Examples
 
@@ -118,7 +119,7 @@ func _ready():
         revenuecat.customer_info_changed.connect(_on_customer_info_changed)
         revenuecat.purchase_result.connect(_on_purchase_result)
 
-        var api_key = OS.get_name() == "iOS" ? "appl_xxx" : "goog_xxx"
+        var api_key = "appl_xxx" if OS.get_name() == "iOS" else "goog_xxx"
         revenuecat.initialize(api_key, "", true)
 
 func _on_customer_info_changed(data):
@@ -352,7 +353,7 @@ By default, R8 minification is **disabled** in release builds. If you want to en
 ## Building (For Developers)
 
 ```bash
-make setup               # Downloads SDKs & prepares build
+make build-godot-headers # Generate Godot headers
 make build-all           # Builds everything
 make build-apple         # Build only iOS
 make build-android       # Build only Android
@@ -383,6 +384,11 @@ revenuecat/
 | Method | Description |
 |--------|-------------|
 | `initialize(api_key, user_id, debug)` | Initializes SDK |
+| `is_configured()` | Returns whether the SDK is configured |
+| `initialize_with_options(api_key, user_id, debug, options)` | Accepts `manual_device_identifier_collection` as a boolean |
+| `has_verified_entitlement(id)` | Checks for an active, verified entitlement in the cache |
+| `check_verified_entitlement(id)` | Emits `verified_entitlement` with the activity and verification status |
+| `track_ad_loaded`, `track_ad_displayed`, `track_ad_opened`, `track_ad_revenue`, `track_ad_failed_to_load` | Each accepts an event dictionary. See [Main.gd](scripts/Main.gd) for examples. |
 | `get_customer_info()` | Requests the current customer info |
 | `fetch_offerings()` | Retrieves offerings |
 | `fetch_products(ids)` | Retrieves product details |
@@ -410,6 +416,10 @@ revenuecat/
 | `logout_finished` | `data: Dictionary` | Logout |
 | `subscriber` | `value: bool` | Subscription flag |
 | `entitlement` | `id, active` | Entitlement result |
+| `verified_entitlement` | `id, active, verification` | Require both an active entitlement and `verified` or `verified_on_device` |
+| `initialization_warning` | `message` | Invalid initialization option |
+| `customer_request_cancelled` | `method, entitlement_id, reason` | Request cancelled after an account change |
+| `ad_tracking_error` | `data: Dictionary` | Ad event validation failed |
 | `paywall_result` | `data: Dictionary` | Paywall close |
 | `restore_finished` | `data: Dictionary` | Restore result |
 

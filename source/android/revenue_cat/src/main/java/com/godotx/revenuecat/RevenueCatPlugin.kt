@@ -42,19 +42,14 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
 
     private var paywallReceiver: android.content.BroadcastReceiver? = null
 
-    private val snapshots = SnapshotStore<CustomerInfo>(
-        { a, b -> a.requestDate.compareTo(b.requestDate) },
-        { it.entitlements.verification == VerificationResult.VERIFIED_ON_DEVICE }
-    )
+    private val snapshots = SnapshotStore<CustomerInfo>({ a, b -> a.requestDate.compareTo(b.requestDate) }, { it.entitlements.verification == VerificationResult.VERIFIED_ON_DEVICE })
 
     private inner class CustomerRequest {
         val purchases = Purchases.sharedInstance
         val userId = purchases.appUserID
         val refresh = snapshots.Refresh(userId)
 
-        fun current() = Purchases.isConfigured && refresh.current(
-            purchases === Purchases.sharedInstance, userId == purchases.appUserID
-        )
+        fun current() = Purchases.isConfigured && refresh.current(purchases === Purchases.sharedInstance, userId == purchases.appUserID)
     }
 
     private val currentCustomerInfo: CustomerInfo?
@@ -63,9 +58,9 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
     private fun activeForVerification(entitlement: EntitlementInfo?): Boolean {
         if (entitlement == null) return false
         val expiry = entitlement.expirationDate
-        return CustomerInfoPolicy.active(entitlement.isActive,
-            entitlement.verification == VerificationResult.VERIFIED_ON_DEVICE,
-            expiry != null && expiry.time <= System.currentTimeMillis())
+        val onDevice = entitlement.verification == VerificationResult.VERIFIED_ON_DEVICE
+        val expired = expiry != null && expiry.time <= System.currentTimeMillis()
+        return CustomerInfoPolicy.active(entitlement.isActive, onDevice, expired)
     }
 
     override fun getPluginName(): String {
@@ -170,6 +165,9 @@ class RevenueCatPlugin(godot: Godot) : GodotPlugin(godot) {
             emitSignal(name, *args)
         }
     }
+
+    @UsedByGodot
+    fun is_configured(): Boolean = Purchases.isConfigured
 
     @UsedByGodot
     fun initialize(api_key: String, user_id: String, debug: Boolean) {

@@ -22,7 +22,7 @@ func _exit_tree() -> void:
 # Android Export Plugin
 # ============================================================================
 class AndroidExportPlugin extends EditorExportPlugin:
-	const SDK_VERSION := "11.9.0"
+	const SDK_VERSION := "11.12.0"
 	const CORE := "revenue_cat/revenue_cat_version"
 	const UI := "revenue_cat/revenue_cat_ui_version"
 

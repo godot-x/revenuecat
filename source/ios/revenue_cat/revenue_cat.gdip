@@ -7,10 +7,7 @@ deinitialization="uninitialize_godotx_revenuecat_module"
 
 [dependencies]
 linked=[]
-embedded=[
-    "RevenueCat.xcframework",
-    "RevenueCatUI.xcframework"
-]
+spm_packages=[{"url": "https://github.com/RevenueCat/purchases-ios-spm.git", "version": "5.116.0", "products": ["RevenueCat", "RevenueCatUI"]}]
 system=["Foundation.framework", "UIKit.framework", "StoreKit.framework"]
 
 capabilities=[]

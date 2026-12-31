@@ -470,7 +470,7 @@ text = "Ad Tracking"
 layout_mode = 2
 theme_override_colors/font_color = Color(0.7, 0.7, 0.7, 1)
 theme_override_font_sizes/font_size = 22
-text = "Sends sample RevenueCat ad monetization events."
+text = "Use a Test Store key to send sample events and simulated revenue."
 autowrap_mode = 3
 
 [node name="TrackSampleAdEventsButton" type="Button" parent="VBoxContainer/ScrollContainer/Content/SectionAdTracking/SectionAdTrackingVBox"]

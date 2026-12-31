@@ -237,6 +237,7 @@ void GodotxRevenueCat::_bind_methods() {
     ADD_SIGNAL(MethodInfo("manage_subscriptions_finished", PropertyInfo(Variant::DICTIONARY, "data")));
     ADD_SIGNAL(MethodInfo("ad_tracking_error", PropertyInfo(Variant::DICTIONARY, "data")));
 
+    ClassDB::bind_method(D_METHOD("is_configured"), &GodotxRevenueCat::is_configured);
     ClassDB::bind_method(D_METHOD("initialize_with_options", "api_key", "user_id", "debug", "options"), &GodotxRevenueCat::initialize_with_options);
     ClassDB::bind_method(D_METHOD("initialize", "api_key", "user_id", "debug"), &GodotxRevenueCat::initialize);
     ClassDB::bind_method(D_METHOD("get_customer_info"), &GodotxRevenueCat::get_customer_info);
@@ -260,6 +261,10 @@ void GodotxRevenueCat::_bind_methods() {
     ClassDB::bind_method(D_METHOD("track_ad_opened", "data"), &GodotxRevenueCat::track_ad_opened);
     ClassDB::bind_method(D_METHOD("track_ad_revenue", "data"), &GodotxRevenueCat::track_ad_revenue);
     ClassDB::bind_method(D_METHOD("track_ad_failed_to_load", "data"), &GodotxRevenueCat::track_ad_failed_to_load);
+}
+
+bool GodotxRevenueCat::is_configured() const {
+    return RCPurchases.isConfigured;
 }
 
 void GodotxRevenueCat::initialize(String api_key, String user_id, bool debug) {

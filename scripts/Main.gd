@@ -2,7 +2,7 @@ extends Control
 
 const REVENUECAT_PLUGIN_NAME = "GodotxRevenueCat"
 var revenuecat = null
-var sdk_initialized := false
+var test_store := false
 
 @onready var api_key_edit = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/ApiKeyEdit
 @onready var user_id_edit = $VBoxContainer/ScrollContainer/Content/SectionInitialize/SectionInitializeVBox/UserIdEdit
@@ -23,7 +23,7 @@ var sdk_initialized := false
 func require_initialized() -> bool:
 	if revenuecat == null:
 		return false
-	if not sdk_initialized:
+	if not revenuecat.is_configured():
 		log_message("⚠️ Initialize RevenueCat first")
 		return false
 	return true
@@ -115,7 +115,7 @@ func _on_initialize_pressed():
 	if revenuecat == null:
 		return
 
-	var api_key = api_key_edit.text
+	var api_key = api_key_edit.text.strip_edges()
 	var user_id = user_id_edit.text
 	var debug_mode = debug_check.button_pressed
 
@@ -123,13 +123,21 @@ func _on_initialize_pressed():
 		log_message("⚠️ API Key required")
 		return
 
+	if revenuecat.is_configured():
+		log_message("RevenueCat is already initialized. Restart the sample to change settings.")
+		return
+
 	if manual_identifiers_check.button_pressed:
-		revenuecat.initialize_with_options(api_key, user_id, debug_mode, {
-			"manual_device_identifier_collection": true
-		})
+		var options := {"manual_device_identifier_collection": true}
+		revenuecat.initialize_with_options(api_key, user_id, debug_mode, options)
 	else:
 		revenuecat.initialize(api_key, user_id, debug_mode)
-	sdk_initialized = true
+
+	if not revenuecat.is_configured():
+		log_message("RevenueCat initialization failed")
+		return
+
+	test_store = api_key.begins_with("test_")
 	log_message("➡️ Initialized RevenueCat")
 
 
@@ -271,6 +279,9 @@ func get_sample_ad_payload() -> Dictionary:
 func _on_track_sample_ad_events_pressed() -> void:
 	if not require_initialized():
 		return
+	if not test_store:
+		log_message("Use a Test Store API key to send sample ad events")
+		return
 
 	var data := get_sample_ad_payload()
 	revenuecat.track_ad_loaded(data)
@@ -283,12 +294,15 @@ func _on_track_sample_ad_events_pressed() -> void:
 	revenue_data["precision"] = "estimated"
 	revenuecat.track_ad_revenue(revenue_data)
 
-	log_message("➡️ tracked sample ad loaded/displayed/opened/revenue")
+	log_message("➡️ Submitted sample ad events")
 	log_message(dict_to_string(revenue_data))
 
 
 func _on_track_sample_ad_failed_to_load_pressed() -> void:
 	if not require_initialized():
+		return
+	if not test_store:
+		log_message("Use a Test Store API key to send sample ad events")
 		return
 
 	var data := {

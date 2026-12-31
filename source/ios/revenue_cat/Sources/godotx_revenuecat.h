@@ -14,6 +14,7 @@ public:
     static GodotxRevenueCat *instance;
     static GodotxRevenueCat *get_singleton();
 
+    bool is_configured() const;
     void initialize(String api_key, String user_id, bool debug);
     void initialize_with_options(String api_key, String user_id, bool debug, Dictionary options);
     void get_customer_info();
